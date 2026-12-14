@@ -78,6 +78,8 @@ struct RecApp {
     audio_devices: Vec<String>,
     open_windows: Vec<WindowEntry>,
     media_files: Vec<MediaFile>,
+    compress_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    pending_clip_at: Option<Instant>,
 }
 
 impl RecApp {
@@ -130,6 +132,8 @@ impl RecApp {
             audio_devices,
             open_windows,
             media_files: Vec::new(),
+            compress_rx: None,
+            pending_clip_at: None,
         };
         app.refresh_library();
         app
@@ -301,15 +305,37 @@ impl RecApp {
         self.last_stats = ProgressStats::default();
     }
 
+    fn queue_clip(&mut self) {
+        let delay = self.cfg.output.post_clip_seconds;
+        if delay == 0 {
+            self.save_clip();
+        } else {
+            self.pending_clip_at = Some(Instant::now() + Duration::from_secs(delay as u64));
+            self.log(format!("Clip queued — capturing {delay}s more..."));
+        }
+    }
+
     fn save_clip(&mut self) {
         let replay_dir = PathBuf::from(&self.cfg.output.replay_dir);
         let clip_dir = PathBuf::from(&self.cfg.output.clip_dir);
-        match replay::save_clip(
-            &replay_dir,
-            &clip_dir,
-            self.cfg.output.replay_buffer_seconds,
-            self.cfg.output.replay_segment_seconds,
-        ) {
+        let result = match self.kind {
+            ActiveKind::Recording => match &self.active_output {
+                Some(active_path) => replay::save_clip_from_recording(
+                    active_path,
+                    &clip_dir,
+                    self.cfg.output.replay_buffer_seconds,
+                ),
+                None => Err("no active recording file".into()),
+            },
+            ActiveKind::Replay => replay::save_clip(
+                &replay_dir,
+                &clip_dir,
+                self.cfg.output.replay_buffer_seconds,
+                self.cfg.output.replay_segment_seconds,
+            ),
+            _ => Err("not recording or replaying".into()),
+        };
+        match result {
             Ok(path) => {
                 tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
                 if let Some(t) = &self.tray {
@@ -397,8 +423,8 @@ impl RecApp {
                     }
                 }
                 HotkeyEvent::SaveClip => {
-                    if self.kind == ActiveKind::Replay {
-                        self.save_clip();
+                    if matches!(self.kind, ActiveKind::Replay | ActiveKind::Recording) {
+                        self.queue_clip();
                     }
                 }
                 HotkeyEvent::Screenshot => {
@@ -422,6 +448,26 @@ impl RecApp {
                     self.stop_active();
                     self.force_exit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        if let Some(deadline) = self.pending_clip_at {
+            if Instant::now() >= deadline {
+                self.pending_clip_at = None;
+                self.save_clip();
+            }
+        }
+
+        if let Some(rx) = &self.compress_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.compress_rx = None;
+                match res {
+                    Ok(path) => {
+                        self.log(format!("Compressed -> {}", path.display()));
+                        self.refresh_library();
+                    }
+                    Err(e) => self.log(format!("Compress failed: {e}")),
                 }
             }
         }
@@ -482,6 +528,9 @@ impl RecApp {
                 if ui.button("Stop Recording").clicked() {
                     self.stop_active();
                 }
+                if ui.button("Save Clip").clicked() {
+                    self.queue_clip();
+                }
             } else if ui.add_enabled(idle, egui::Button::new("Start Record")).clicked() {
                 self.start_record();
             }
@@ -491,7 +540,7 @@ impl RecApp {
                     self.stop_active();
                 }
                 if ui.button("Save Clip").clicked() {
-                    self.save_clip();
+                    self.queue_clip();
                 }
             } else if ui.add_enabled(idle, egui::Button::new("Start Replay")).clicked() {
                 self.start_replay();
@@ -616,15 +665,37 @@ impl RecApp {
                     ui.strong("Action");
                     ui.end_row();
 
-                    for item in &self.media_files {
+                    for item in self.media_files.clone() {
                         ui.label(item.kind);
                         ui.monospace(&item.name);
                         ui.monospace(format!("{:.1} MB", item.size_mb));
                         let dt: DateTime<Local> = item.modified.into();
                         ui.monospace(dt.format("%Y-%m-%d %H:%M").to_string());
-                        if ui.button("Play").clicked() {
-                            open_in_shell(&item.path);
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Play").clicked() {
+                                open_in_shell(&item.path);
+                            }
+                            let busy = self.compress_rx.is_some();
+                            for mb in [10.0_f64, 25.0_f64] {
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new(format!("{} MB", mb as u32)))
+                                    .clicked()
+                                {
+                                    let path = item.path.clone();
+                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    self.compress_rx = Some(rx);
+                                    self.log(format!(
+                                        "Compressing {} to {} MB...",
+                                        item.name, mb as u32
+                                    ));
+                                    std::thread::spawn(move || {
+                                        let _ = tx.send(crate::compress::compress_to_target_mb(
+                                            &path, mb,
+                                        ));
+                                    });
+                                }
+                            }
+                        });
                         ui.end_row();
                     }
                 });
@@ -798,6 +869,23 @@ impl RecApp {
                     ui.label("High motion boost:");
                     ui.checkbox(&mut self.cfg.video.high_motion_boost, "");
                     ui.end_row();
+
+                    ui.label("Est. size:");
+                    if self.cfg.video.rate_control.eq_ignore_ascii_case("cqp") {
+                        ui.label("Varies by scene (CQP)");
+                    } else if let Some(v_mbps) = parse_bitrate_mbps(&self.cfg.video.bitrate) {
+                        let a_mbps = if self.cfg.audio.enabled {
+                            parse_bitrate_mbps(&self.cfg.audio.bitrate).unwrap_or(0.192)
+                        } else {
+                            0.0
+                        };
+                        let mb_per_min = (v_mbps + a_mbps) * 60.0 / 8.0;
+                        let gb_per_hr = mb_per_min * 60.0 / 1024.0;
+                        ui.monospace(format!("~{mb_per_min:.1} MB/min (~{gb_per_hr:.2} GB/hr)"));
+                    } else {
+                        ui.label("Invalid bitrate");
+                    }
+                    ui.end_row();
                 });
             });
 
@@ -876,6 +964,10 @@ impl RecApp {
                     ui.add(egui::DragValue::new(&mut self.cfg.output.replay_segment_seconds).range(1..=30));
                     ui.end_row();
 
+                    ui.label("Post-hotkey clip tail (s):");
+                    ui.add(egui::DragValue::new(&mut self.cfg.output.post_clip_seconds).range(0..=30));
+                    ui.end_row();
+
                     ui.label("Audio cues (beep):");
                     ui.checkbox(&mut self.cfg.output.audio_cues, "");
                     ui.end_row();
@@ -931,7 +1023,8 @@ fn collect_media_dir(dir: &Path, kind: &'static str, out: &mut Vec<MediaFile>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "mkv" && ext != "mp4" {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -955,6 +1048,23 @@ fn collect_media_dir(dir: &Path, kind: &'static str, out: &mut Vec<MediaFile>) {
 
 fn open_in_shell(path: &Path) {
     let _ = Command::new("explorer.exe").arg(path).spawn();
+}
+
+fn parse_bitrate_mbps(spec: &str) -> Option<f64> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, mult) = if let Some(n) = s.strip_suffix(['G', 'g']) {
+        (n, 1000.0)
+    } else if let Some(n) = s.strip_suffix(['M', 'm']) {
+        (n, 1.0)
+    } else if let Some(n) = s.strip_suffix(['K', 'k']) {
+        (n, 0.001)
+    } else {
+        (s, 1e-6)
+    };
+    num.trim().parse::<f64>().ok().map(|v| v * mult)
 }
 
 fn truncate(s: &str, max: usize) -> String {

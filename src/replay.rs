@@ -108,6 +108,45 @@ pub fn save_clip(
     Ok(out_path)
 }
 
+/// Extract the last `buffer_seconds` from an actively-written MKV recording.
+pub fn save_clip_from_recording(
+    active_mkv: &Path,
+    clip_dir: &Path,
+    buffer_seconds: u32,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(clip_dir)
+        .map_err(|e| format!("failed to create {}: {e}", clip_dir.display()))?;
+
+    let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S_%3f");
+    let mut out_path = clip_dir.join(format!("clip_{stamp}.mkv"));
+    let mut suffix = 1u32;
+    while out_path.exists() {
+        out_path = clip_dir.join(format!("clip_{stamp}_{suffix}.mkv"));
+        suffix += 1;
+    }
+
+    let status = ffmpeg_command()
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-sseof",
+            &format!("-{}", buffer_seconds.max(1)),
+            "-i",
+        ])
+        .arg(active_mkv)
+        .args(["-c", "copy"])
+        .arg(&out_path)
+        .status()
+        .map_err(|e| format!("failed to run ffmpeg clip extract: {e}"))?;
+
+    if !status.success() {
+        return Err(format!("ffmpeg clip extract exited with {status}"));
+    }
+    Ok(out_path)
+}
+
 /// Prune oldest `.mkv` files across `record_dir` and `clip_dir` if total size exceeds `max_gb`.
 pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> usize {
     if max_gb <= 0.0 {

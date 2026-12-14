@@ -47,6 +47,7 @@ clip_dir = "clips"
 screenshot_dir = "screenshots"
 replay_buffer_seconds = 30
 replay_segment_seconds = 5
+post_clip_seconds = 0      # extra seconds to capture after pressing Save Clip
 audio_cues = true          # subtle beep on start/stop/clip save
 visual_toast = false       # show Windows tray notification on start/stop/clip
 start_minimized = false    # start GUI hidden in the system tray

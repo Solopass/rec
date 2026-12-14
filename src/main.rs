@@ -1,8 +1,10 @@
 mod audio;
+mod compress;
 mod config;
 mod ffmpeg;
 mod gui;
 mod hotkeys;
+mod instance;
 mod replay;
 mod telemetry;
 mod tray;
@@ -83,8 +85,26 @@ fn run() -> Result<(), String> {
     let cli = Cli::parse();
 
     let command = match cli.command {
-        Some(Commands::Gui { minimized }) => return gui::run_gui(cli.config, minimized),
-        None => return gui::run_gui(cli.config, false),
+        Some(Commands::Gui { minimized }) => {
+            let _instance_guard = match instance::SingleInstance::acquire(
+                "Local\\RecScreenRecorderMutex",
+                "RecTrayClass",
+            )? {
+                Some(guard) => guard,
+                None => return Ok(()),
+            };
+            return gui::run_gui(cli.config, minimized);
+        }
+        None => {
+            let _instance_guard = match instance::SingleInstance::acquire(
+                "Local\\RecScreenRecorderMutex",
+                "RecTrayClass",
+            )? {
+                Some(guard) => guard,
+                None => return Ok(()),
+            };
+            return gui::run_gui(cli.config, false);
+        }
         Some(cmd) => cmd,
     };
 

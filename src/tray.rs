@@ -67,6 +67,7 @@ impl TrayHandle {
         };
 
         const WM_TRAY: u32 = WM_APP + 1;
+        const WM_SHOW_EXISTING: u32 = WM_APP + 2;
         const CMD_SHOW: usize = 1001;
         const CMD_EXIT: usize = 1002;
 
@@ -116,6 +117,20 @@ impl TrayHandle {
                                 );
                                 PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
+                            }
+                        }
+                        return 0;
+                    }
+                    if msg == WM_SHOW_EXISTING {
+                        let tx_ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                            hwnd,
+                            windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                        ) as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>);
+                        if !tx_ptr.is_null() {
+                            let state = &*(tx_ptr);
+                            let _ = state.0.send(TrayEvent::ShowWindow);
+                            if let Some(w) = &state.1 {
+                                w();
                             }
                         }
                         return 0;
