@@ -1,13 +1,17 @@
+mod audio;
 mod config;
 mod ffmpeg;
+mod gui;
 mod hotkeys;
 mod replay;
+mod telemetry;
 
 use chrono::Local;
 use clap::{Parser, Subcommand};
 use config::Config;
 use ffmpeg::{FfmpegProcess, RunMode};
 use hotkeys::{HotkeyEvent, HotkeyListener};
+use telemetry::TelemetryMonitor;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -24,11 +28,13 @@ struct Cli {
     config: PathBuf,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Launch the desktop GUI (also the default when run with no arguments)
+    Gui,
     /// Start recording immediately (press Ctrl+C or start_stop hotkey to stop)
     Record {
         /// Optional output path override
@@ -62,11 +68,16 @@ fn main() {
 fn run() -> Result<(), String> {
     let cli = Cli::parse();
 
-    if matches!(cli.command, Commands::Devices) {
+    let command = match cli.command {
+        Some(Commands::Gui) | None => return gui::run_gui(cli.config),
+        Some(cmd) => cmd,
+    };
+
+    if matches!(command, Commands::Devices) {
         return ffmpeg::print_dshow_devices().map_err(|e| format!("failed to list devices: {e}"));
     }
 
-    if matches!(cli.command, Commands::Init) {
+    if matches!(command, Commands::Init) {
         if cli.config.exists() {
             return Err(format!("{} already exists", cli.config.display()));
         }
@@ -88,7 +99,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("failed to install Ctrl+C handler: {e}"))?;
     }
 
-    match cli.command {
+    match command {
         Commands::Record { out, duration } => run_record(&cfg, out, duration, &stop_flag),
         Commands::Replay => run_replay(&cfg, &stop_flag),
         Commands::Clip => {
@@ -103,7 +114,7 @@ fn run() -> Result<(), String> {
         }
         Commands::Stream => run_stream(&cfg, &stop_flag),
         Commands::Watch => run_watch(&cfg, &stop_flag),
-        Commands::Devices | Commands::Init => unreachable!(),
+        Commands::Gui | Commands::Devices | Commands::Init => unreachable!(),
     }
 }
 
@@ -141,6 +152,7 @@ fn run_record(
     .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
 
     let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip).ok();
+    let mut telemetry = TelemetryMonitor::new();
     let deadline = duration.map(|s| Instant::now() + Duration::from_secs(s));
     let mut last_print = Instant::now();
 
@@ -161,7 +173,14 @@ fn run_record(
             return Ok(());
         }
         if last_print.elapsed() >= Duration::from_millis(500) {
-            print_status(&proc.stats().format_line("REC"));
+            let t = telemetry.sample(Some(proc.pid()));
+            let line = format!(
+                "{} | CPU {:>4.1}% | FF {:.0} MB",
+                proc.stats().format_line("REC"),
+                t.sys_cpu_pct,
+                t.ffmpeg_mem_mb
+            );
+            print_status(&line);
             last_print = Instant::now();
         }
         if let Some(hk) = &hotkeys {

@@ -51,6 +51,7 @@ pub struct VideoConfig {
 #[serde(default)]
 pub struct AudioConfig {
     pub enabled: bool,
+    pub desktop_loopback: bool,
     pub device: String,
     pub bitrate: String,
 }
@@ -140,6 +141,7 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            desktop_loopback: true,
             device: String::new(),
             bitrate: "192k".into(),
         }
@@ -191,5 +193,12 @@ impl Config {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+    }
+
+    /// Save configuration to a TOML file.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| format!("failed to serialize config: {e}"))?;
+        fs::write(path, body).map_err(|e| format!("failed to write {}: {e}", path.display()))
     }
 }

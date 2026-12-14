@@ -1,3 +1,4 @@
+use crate::audio::LoopbackPipe;
 use crate::config::{CaptureConfig, Config, VideoConfig};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
@@ -49,12 +50,19 @@ pub struct FfmpegProcess {
     child: Child,
     stats: Arc<Mutex<ProgressStats>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    _loopback: Option<LoopbackPipe>,
 }
 
 impl FfmpegProcess {
     /// Spawn ffmpeg for the given mode and config.
     pub fn spawn(cfg: &Config, mode: RunMode) -> io::Result<Self> {
-        let mut args = build_args(cfg, &mode);
+        let loopback = if cfg.audio.enabled && cfg.audio.desktop_loopback {
+            Some(LoopbackPipe::start().map_err(|e| io::Error::other(e))?)
+        } else {
+            None
+        };
+        let pipe_path = loopback.as_ref().map(|p| p.input_url.as_str());
+        let mut args = build_args_with_pipe(cfg, &mode, pipe_path);
         // Emit machine-readable progress to stdout while keeping stderr quiet unless it errors.
         args.splice(2..2, [
             "-nostats".to_string(),
@@ -132,7 +140,12 @@ impl FfmpegProcess {
             child,
             stats,
             stderr_tail,
+            _loopback: loopback,
         })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub fn stats(&self) -> ProgressStats {
@@ -183,24 +196,59 @@ impl Drop for FfmpegProcess {
 }
 
 /// Build the complete ffmpeg CLI argument list for a given mode.
+#[allow(dead_code)]
 pub fn build_args(cfg: &Config, mode: &RunMode) -> Vec<String> {
+    let pipe = if cfg.audio.enabled && cfg.audio.desktop_loopback {
+        Some(r"\\.\pipe\rec_wasapi_preview")
+    } else {
+        None
+    };
+    build_args_with_pipe(cfg, mode, pipe)
+}
+
+pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<&str>) -> Vec<String> {
     let mut args = vec!["-y".to_string(), "-hide_banner".to_string()];
 
     let filter = build_capture_filter(&cfg.capture);
-    args.push("-filter_complex".into());
-    args.push(format!("{filter}[v]"));
+    let has_loopback = cfg.audio.enabled && loopback_pipe.is_some();
+    let has_mic = cfg.audio.enabled && !cfg.audio.device.trim().is_empty();
+    let has_audio = has_loopback || has_mic;
 
-    let has_audio = cfg.audio.enabled && !cfg.audio.device.trim().is_empty();
-    if has_audio {
+    if let Some(pipe_path) = loopback_pipe.filter(|_| has_loopback) {
+        args.extend([
+            "-f".into(),
+            "f32le".into(),
+            "-ar".into(),
+            "48000".into(),
+            "-ac".into(),
+            "2".into(),
+            "-i".into(),
+            pipe_path.to_string(),
+        ]);
+    }
+
+    if has_mic {
         args.push("-f".into());
         args.push("dshow".into());
         args.push("-i".into());
         args.push(format!("audio={}", cfg.audio.device.trim()));
     }
 
+    args.push("-filter_complex".into());
+    if has_loopback && has_mic {
+        args.push(format!(
+            "{filter}[v];[0:a][1:a]amix=inputs=2:duration=longest[a]"
+        ));
+    } else {
+        args.push(format!("{filter}[v]"));
+    }
+
     args.push("-map".into());
     args.push("[v]".into());
-    if has_audio {
+    if has_loopback && has_mic {
+        args.push("-map".into());
+        args.push("[a]".into());
+    } else if has_audio {
         args.push("-map".into());
         args.push("0:a".into());
     }
