@@ -122,7 +122,9 @@ impl RecApp {
             telemetry: TelemetryMonitor::new(),
             last_telemetry: TelemetrySnapshot::default(),
             last_stats: ProgressStats::default(),
-            last_sample: Instant::now() - Duration::from_secs(2),
+            last_sample: Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .unwrap_or_else(Instant::now),
             logs,
             status_banner: String::new(),
             audio_devices,
@@ -360,6 +362,7 @@ impl RecApp {
                     self.proc = None;
                     self.kind = ActiveKind::Idle;
                     self.active_output = None;
+                    self.last_stats = ProgressStats::default();
                     if status.success() {
                         self.log("FFmpeg finished cleanly");
                     } else {

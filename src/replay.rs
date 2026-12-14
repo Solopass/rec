@@ -114,9 +114,14 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
         return 0;
     }
     let cap_bytes = (max_gb * 1024.0 * 1024.0 * 1024.0) as u64;
-    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut dirs = vec![fs::canonicalize(record_dir).unwrap_or_else(|_| record_dir.to_path_buf())];
+    let clip_canon = fs::canonicalize(clip_dir).unwrap_or_else(|_| clip_dir.to_path_buf());
+    if clip_canon != dirs[0] {
+        dirs.push(clip_canon);
+    }
 
-    for dir in [record_dir, clip_dir] {
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -184,5 +189,23 @@ mod tests {
     fn wrap_count_covers_buffer_plus_headroom() {
         assert_eq!(compute_wrap_count(30, 5), 8);
         assert_eq!(compute_wrap_count(30, 30), 4);
+    }
+
+    #[test]
+    fn enforce_storage_cap_deduplicates_identical_dirs() {
+        let dir = std::env::temp_dir().join(format!("rec_cap_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.mkv");
+        let f2 = dir.join("b.mkv");
+        fs::write(&f1, vec![0u8; 600_000]).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&f2, vec![0u8; 600_000]).unwrap();
+
+        // Cap is ~1.5 MB; total is 1.2 MB. Without deduplication it would count 2.4 MB and delete!
+        let removed = enforce_storage_cap(&dir, &dir, 1.5 / 1024.0);
+        assert_eq!(removed, 0);
+        assert!(f1.exists() && f2.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

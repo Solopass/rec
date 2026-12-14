@@ -62,6 +62,7 @@ pub struct FfmpegProcess {
     child: Child,
     stats: Arc<Mutex<ProgressStats>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_handle: Option<thread::JoinHandle<()>>,
     _loopback: Option<LoopbackPipe>,
 }
 
@@ -133,7 +134,7 @@ impl FfmpegProcess {
             });
         }
 
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_handle = child.stderr.take().map(|stderr| {
             let tail_ref = Arc::clone(&stderr_tail);
             thread::spawn(move || {
                 let reader = BufReader::new(stderr);
@@ -145,13 +146,14 @@ impl FfmpegProcess {
                         guard.push_back(line);
                     }
                 }
-            });
-        }
+            })
+        });
 
         Ok(Self {
             child,
             stats,
             stderr_tail,
+            stderr_handle,
             _loopback: loopback,
         })
     }
@@ -171,14 +173,25 @@ impl FfmpegProcess {
             .unwrap_or_default()
     }
 
+    fn join_stderr(&mut self) {
+        if let Some(h) = self.stderr_handle.take() {
+            let _ = h.join();
+        }
+    }
+
     /// Check if the child has exited without blocking.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.child.try_wait()
+        let res = self.child.try_wait()?;
+        if res.is_some() {
+            self.join_stderr();
+        }
+        Ok(res)
     }
 
     /// Gracefully stop ffmpeg by sending 'q\n' to stdin, falling back to kill after timeout.
     pub fn stop(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
         if let Some(status) = self.child.try_wait()? {
+            self.join_stderr();
             return Ok(status);
         }
 
@@ -190,11 +203,14 @@ impl FfmpegProcess {
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.child.try_wait()? {
+                self.join_stderr();
                 return Ok(status);
             }
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
-                return self.child.wait();
+                let status = self.child.wait()?;
+                self.join_stderr();
+                return Ok(status);
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -371,7 +387,7 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
     };
 
     if cap.hdr_tonemap {
-        format!("{base},hwdownload,format=p010le,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12")
+        format!("{base},hwdownload,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12")
     } else {
         base
     }
@@ -385,8 +401,9 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
     args.extend(["-c:v".into(), v.codec.clone()]);
     args.extend(["-rc".into(), v.rate_control.clone()]);
 
+    let is_av1 = v.codec.eq_ignore_ascii_case("av1_amf");
     if v.rate_control.eq_ignore_ascii_case("cqp") {
-        let (qp_i, qp_p) = if v.codec == "av1_amf" {
+        let (qp_i, qp_p) = if is_av1 {
             (v.qp_i.min(255), v.qp_p.min(255))
         } else {
             (v.qp_i.min(51), v.qp_p.min(51))
@@ -397,7 +414,7 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
             "-qp_p".into(),
             qp_p.to_string(),
         ]);
-        if v.codec == "av1_amf" {
+        if is_av1 {
             args.extend(["-qp_b".into(), v.qp_b.min(255).to_string()]);
         }
     } else {
@@ -416,7 +433,7 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
 
     args.extend(["-g".into(), gop.to_string()]);
 
-    if v.codec == "av1_amf" {
+    if is_av1 {
         args.extend([
             "-max_b_frames".into(),
             v.b_frames.to_string(),

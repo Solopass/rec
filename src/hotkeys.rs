@@ -39,7 +39,12 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
             "shift" => mods |= MOD_SHIFT,
             "alt" => mods |= MOD_ALT,
             "win" | "super" => mods |= MOD_WIN,
-            _ => key_part = Some(part),
+            _ => {
+                if key_part.is_some() {
+                    return Err(format!("unexpected token '{part}' in hotkey '{spec}'"));
+                }
+                key_part = Some(part);
+            }
         }
     }
 
@@ -217,5 +222,10 @@ mod tests {
         let (mods, vk) = parse_hotkey("Alt+F10").unwrap();
         assert_eq!(mods, 0x4000 | 0x0001);
         assert_eq!(vk, 0x79);
+    }
+
+    #[test]
+    fn rejects_typo_or_multi_key_hotkey() {
+        assert!(parse_hotkey("Ctrl+Shfit+R").is_err());
     }
 }

@@ -96,10 +96,7 @@ fn run() -> Result<(), String> {
         if cli.config.exists() {
             return Err(format!("{} already exists", cli.config.display()));
         }
-        let body = toml::to_string_pretty(&Config::default())
-            .map_err(|e| format!("failed to serialize default config: {e}"))?;
-        fs::write(&cli.config, body)
-            .map_err(|e| format!("failed to write {}: {e}", cli.config.display()))?;
+        Config::default().save(&cli.config)?;
         println!("wrote {}", cli.config.display());
         return Ok(());
     }

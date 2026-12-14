@@ -217,6 +217,10 @@ impl Config {
 
     /// Save configuration to a TOML file.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+        }
         let body = toml::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
         fs::write(path, body).map_err(|e| format!("failed to write {}: {e}", path.display()))
