@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod audio;
 mod compress;
 mod config;
@@ -79,6 +81,14 @@ enum Commands {
 }
 
 fn main() {
+    #[cfg(all(windows, not(debug_assertions)))]
+    if std::env::args_os().len() > 1 {
+        unsafe {
+            use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+
     if let Err(err) = run() {
         eprintln!("error: {err}");
         std::process::exit(1);
