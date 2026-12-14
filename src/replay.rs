@@ -91,7 +91,7 @@ pub fn save_clip(
 
     fs::write(&list_path, list_body).map_err(|e| format!("failed to write concat list: {e}"))?;
 
-    let out = ffmpeg_command()
+    let res = ffmpeg_command()
         .args([
             "-y",
             "-hide_banner",
@@ -106,12 +106,17 @@ pub fn save_clip(
         .arg(&list_path)
         .args(["-map", "0", "-c", "copy"])
         .arg(&out_path)
-        .output()
-        .map_err(|e| format!("failed to run ffmpeg concat: {e}"))?;
+        .output();
 
     let _ = fs::remove_file(&list_path);
 
+    let out = res.map_err(|e| {
+        let _ = fs::remove_file(&out_path);
+        format!("failed to run ffmpeg concat: {e}")
+    })?;
+
     if !out.status.success() {
+        let _ = fs::remove_file(&out_path);
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
             "ffmpeg concat exited with {}: {}",
@@ -165,9 +170,13 @@ pub fn save_clip_from_recording(
         .args(["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"])
         .arg(&out_path)
         .output()
-        .map_err(|e| format!("failed to run ffmpeg clip extract: {e}"))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&out_path);
+            format!("failed to run ffmpeg clip extract: {e}")
+        })?;
 
     if !out.status.success() {
+        let _ = fs::remove_file(&out_path);
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!(
             "ffmpeg clip extract exited with {}: {}",
@@ -224,7 +233,11 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
 
 /// Remove `<stem>_bookmarks.txt` next to a deleted `.mkv` file if present.
 pub fn remove_bookmark_sidecar(mkv_path: &Path) {
-    if mkv_path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+    let is_mkv = mkv_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    if !is_mkv {
         return;
     }
     if let (Some(parent), Some(stem)) = (
@@ -278,7 +291,7 @@ fn collect_media_for_cap(
             continue;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext != "mkv" && ext != "mp4" {
+        if !ext.eq_ignore_ascii_case("mkv") && !ext.eq_ignore_ascii_case("mp4") {
             continue;
         }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -312,7 +325,7 @@ fn collect_segments(replay_dir: &Path) -> Result<Vec<(PathBuf, SystemTime)>, Str
         }
     }
 
-    segments.sort_by_key(|(_, modified)| *modified);
+    segments.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     Ok(segments)
 }
 

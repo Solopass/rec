@@ -643,7 +643,8 @@ impl RecState {
                     } else {
                         self.log(format!("FFmpeg exited ({status})"));
                         for line in tail.into_iter().rev().take(3).rev() {
-                            self.log(format!("  {line}"));
+                            let safe = crate::config::redact_secret(&line, &self.cfg.stream.key);
+                            self.log(format!("  {safe}"));
                         }
                     }
                     self.refresh_library();

@@ -2,6 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Replace non-empty `secret.trim()` occurrences with `"***"`.
+pub fn redact_secret(text: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(trimmed, "***")
+    }
+}
+
 /// Strip Windows extended-length `\\?\` prefix while preserving UNC `\\server\share` paths.
 pub fn clean_windows_path_string(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -244,6 +254,11 @@ impl Config {
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
             toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?
         };
+        cfg.capture.framerate = cfg.capture.framerate.max(1);
+        cfg.video.gop = cfg.video.gop.max(1);
+        cfg.stream.gop = cfg.stream.gop.max(1);
+        cfg.output.replay_segment_seconds = cfg.output.replay_segment_seconds.max(1);
+        cfg.output.replay_buffer_seconds = cfg.output.replay_buffer_seconds.max(1);
         cfg.base_dir = base_dir;
         Ok(cfg)
     }
@@ -333,4 +348,29 @@ fn resolve_base_dir(config_path: &Path) -> Option<PathBuf> {
         }
     }
     std::env::current_dir().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_clamps_zero_values_to_one() {
+        let dir = std::env::temp_dir().join(format!("rec_cfg_zero_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("rec.toml");
+        fs::write(
+            &cfg_path,
+            "[capture]\nframerate = 0\n[video]\ngop = 0\n[stream]\ngop = 0\n[output]\nreplay_segment_seconds = 0\nreplay_buffer_seconds = 0\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        assert_eq!(cfg.capture.framerate, 1);
+        assert_eq!(cfg.video.gop, 1);
+        assert_eq!(cfg.stream.gop, 1);
+        assert_eq!(cfg.output.replay_segment_seconds, 1);
+        assert_eq!(cfg.output.replay_buffer_seconds, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

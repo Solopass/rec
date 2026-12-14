@@ -156,11 +156,13 @@ pub fn compress_to_target_mb(input: &Path, target_mb: f64) -> Result<PathBuf, St
     }
     cmd.args(["-movflags", "+faststart"]).arg(&out_path);
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run ffmpeg compress: {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        let _ = std::fs::remove_file(&out_path);
+        format!("failed to run ffmpeg compress: {e}")
+    })?;
 
     if !out.status.success() {
+        let _ = std::fs::remove_file(&out_path);
         return Err(format!(
             "compress failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -200,9 +202,13 @@ pub fn trim_clip(input: &Path, start_s: f64, end_s: f64) -> Result<PathBuf, Stri
         .args(["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"])
         .arg(&out_path)
         .output()
-        .map_err(|e| format!("failed to run ffmpeg trim: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&out_path);
+            format!("failed to run ffmpeg trim: {e}")
+        })?;
 
     if !out.status.success() {
+        let _ = std::fs::remove_file(&out_path);
         return Err(format!(
             "trim failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()

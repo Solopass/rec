@@ -84,7 +84,13 @@ pub struct TrayHandle {
 }
 
 #[cfg(windows)]
-type TrayState = (mpsc::Sender<TrayEvent>, Option<Wakeup>, Arc<AtomicIsize>);
+struct TrayState {
+    tx: mpsc::Sender<TrayEvent>,
+    wakeup: Option<Wakeup>,
+    main_hwnd: Arc<AtomicIsize>,
+    wm_taskbar_created: u32,
+    nid: windows_sys::Win32::UI::Shell::NOTIFYICONDATAW,
+}
 
 #[cfg(windows)]
 impl TrayHandle {
@@ -101,9 +107,9 @@ impl TrayHandle {
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
             DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IsWindow,
             LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-            WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-            WNDCLASSW,
+            RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+            TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+            WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
         };
 
         const WM_TRAY: u32 = WM_APP + 1;
@@ -133,9 +139,9 @@ impl TrayHandle {
                         if !tx_ptr.is_null() {
                             let state = &*(tx_ptr as *const TrayState);
                             if ev == WM_LBUTTONUP {
-                                restore_native_window(state.2.load(Ordering::Relaxed));
-                                let _ = state.0.send(TrayEvent::ShowWindow);
-                                if let Some(w) = &state.1 {
+                                restore_native_window(state.main_hwnd.load(Ordering::Relaxed));
+                                let _ = state.tx.send(TrayEvent::ShowWindow);
+                                if let Some(w) = &state.wakeup {
                                     w();
                                 }
                             } else if ev == WM_RBUTTONUP {
@@ -169,9 +175,9 @@ impl TrayHandle {
                         ) as *const TrayState;
                         if !tx_ptr.is_null() {
                             let state = &*(tx_ptr);
-                            restore_native_window(state.2.load(Ordering::Relaxed));
-                            let _ = state.0.send(TrayEvent::ShowWindow);
-                            if let Some(w) = &state.1 {
+                            restore_native_window(state.main_hwnd.load(Ordering::Relaxed));
+                            let _ = state.tx.send(TrayEvent::ShowWindow);
+                            if let Some(w) = &state.wakeup {
                                 w();
                             }
                         }
@@ -186,16 +192,16 @@ impl TrayHandle {
                             let state = &*(tx_ptr);
                             match wparam & 0xFFFF {
                                 CMD_SHOW => {
-                                    restore_native_window(state.2.load(Ordering::Relaxed));
-                                    let _ = state.0.send(TrayEvent::ShowWindow);
-                                    if let Some(w) = &state.1 {
+                                    restore_native_window(state.main_hwnd.load(Ordering::Relaxed));
+                                    let _ = state.tx.send(TrayEvent::ShowWindow);
+                                    if let Some(w) = &state.wakeup {
                                         w();
                                     }
                                 }
                                 CMD_EXIT => {
-                                    restore_native_window(state.2.load(Ordering::Relaxed));
-                                    let _ = state.0.send(TrayEvent::Exit);
-                                    if let Some(w) = &state.1 {
+                                    restore_native_window(state.main_hwnd.load(Ordering::Relaxed));
+                                    let _ = state.tx.send(TrayEvent::Exit);
+                                    if let Some(w) = &state.wakeup {
                                         w();
                                     }
                                 }
@@ -203,6 +209,17 @@ impl TrayHandle {
                             }
                         }
                         return 0;
+                    }
+                    let tx_ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                        hwnd,
+                        windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    ) as *const TrayState;
+                    if !tx_ptr.is_null() {
+                        let state = &*(tx_ptr);
+                        if state.wm_taskbar_created != 0 && msg == state.wm_taskbar_created {
+                            Shell_NotifyIconW(NIM_ADD, &state.nid);
+                            return 0;
+                        }
                     }
                     if msg == WM_CLOSE {
                         PostQuitMessage(0);
@@ -249,13 +266,8 @@ impl TrayHandle {
                 return;
             }
 
-            let tx_box: Box<TrayState> = Box::new((tx, wakeup, main_hwnd));
-            let tx_raw = Box::into_raw(tx_box);
-            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                hwnd,
-                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                tx_raw as isize,
-            );
+            let taskbar_msg: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+            let wm_taskbar_created = RegisterWindowMessageW(taskbar_msg.as_ptr());
 
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -265,6 +277,21 @@ impl TrayHandle {
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
             copy_utf16_z(&mut nid.szTip, "rec — AMD RX 9070 XT Recorder");
+
+            let tx_box = Box::new(TrayState {
+                tx,
+                wakeup,
+                main_hwnd,
+                wm_taskbar_created,
+                nid,
+            });
+            let tx_raw = Box::into_raw(tx_box);
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                tx_raw as isize,
+            );
+
             Shell_NotifyIconW(NIM_ADD, &nid);
 
             let _ = hwnd_tx.send(Ok(hwnd as isize));
