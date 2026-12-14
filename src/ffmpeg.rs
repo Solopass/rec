@@ -301,6 +301,9 @@ pub fn build_args_with_pipe(
     if cfg.audio.mic_gain_db.abs() > 0.05 {
         mic_filters.push(format!("volume={:.1}dB", cfg.audio.mic_gain_db));
     }
+    if separate {
+        mic_filters.push("aresample=48000:async=1:first_pts=0".to_string());
+    }
 
     let mic_input = if has_loopback { "1:a" } else { "0:a" };
     let (mic_filter_in, mic_map) = if has_mic && !mic_filters.is_empty() {
@@ -788,12 +791,16 @@ mod tests {
             Some("tcp://127.0.0.1:9999"),
         );
         let joined = args.join(" ");
-        assert!(joined.contains("[1:a]afftdn=nf=-25,volume=3.0dB[mic]"));
+        assert!(
+            joined.contains(
+                "[1:a]afftdn=nf=-25,volume=3.0dB,aresample=48000:async=1:first_pts=0[mic]"
+            )
+        );
         assert!(joined.contains("-map [v] -map 0:a -map [mic]"));
     }
 
     #[test]
-    fn separate_tracks_without_mic_filters_maps_raw_stream() {
+    fn separate_tracks_without_mic_filters_resamples_and_maps_mic() {
         let mut cfg = Config::default();
         cfg.audio.enabled = true;
         cfg.audio.desktop_loopback = true;
@@ -809,8 +816,8 @@ mod tests {
             Some("tcp://127.0.0.1:9999"),
         );
         let joined = args.join(" ");
-        assert!(joined.contains("-map [v] -map 0:a -map 1:a"));
-        assert!(!joined.contains("-map [1:a]"));
+        assert!(joined.contains("[1:a]aresample=48000:async=1:first_pts=0[mic]"));
+        assert!(joined.contains("-map [v] -map 0:a -map [mic]"));
         assert!(joined.contains("-metadata:s:a:0 title=Desktop -metadata:s:a:1 title=Mic"));
     }
 
