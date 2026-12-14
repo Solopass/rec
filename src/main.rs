@@ -9,11 +9,12 @@ use config::Config;
 use ffmpeg::{FfmpegProcess, RunMode};
 use hotkeys::{HotkeyEvent, HotkeyListener};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(name = "rec", version, about = "GPU-resident screen recorder wrapper for AMD AMF")]
@@ -39,6 +40,8 @@ enum Commands {
     },
     /// Run rolling instant replay buffer; press save_clip hotkey to save a clip
     Replay,
+    /// Save a clip right now from an active replay buffer directory
+    Clip,
     /// Stream to RTMP endpoint configured in rec.toml
     Stream,
     /// Idle listener: toggle recording with start_stop hotkey
@@ -88,6 +91,16 @@ fn run() -> Result<(), String> {
     match cli.command {
         Commands::Record { out, duration } => run_record(&cfg, out, duration, &stop_flag),
         Commands::Replay => run_replay(&cfg, &stop_flag),
+        Commands::Clip => {
+            let path = replay::save_clip(
+                Path::new(&cfg.output.replay_dir),
+                Path::new(&cfg.output.clip_dir),
+                cfg.output.replay_buffer_seconds,
+                cfg.output.replay_segment_seconds,
+            )?;
+            println!("saved clip -> {}", path.display());
+            Ok(())
+        }
         Commands::Stream => run_stream(&cfg, &stop_flag),
         Commands::Watch => run_watch(&cfg, &stop_flag),
         Commands::Devices | Commands::Init => unreachable!(),
@@ -128,19 +141,28 @@ fn run_record(
     .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
 
     let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip).ok();
-    let deadline = duration.map(|s| std::time::Instant::now() + Duration::from_secs(s));
+    let deadline = duration.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut last_print = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some(limit) = deadline {
-            if std::time::Instant::now() >= limit {
+            if Instant::now() >= limit {
                 break;
             }
         }
         if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+            println!();
             if !status.success() {
+                for line in proc.stderr_tail() {
+                    eprintln!("ffmpeg: {line}");
+                }
                 return Err(format!("ffmpeg exited unexpectedly ({status})"));
             }
             return Ok(());
+        }
+        if last_print.elapsed() >= Duration::from_millis(500) {
+            print_status(&proc.stats().format_line("REC"));
+            last_print = Instant::now();
         }
         if let Some(hk) = &hotkeys {
             if let Ok(HotkeyEvent::StartStop) = hk.rx.try_recv() {
@@ -150,11 +172,16 @@ fn run_record(
         thread::sleep(Duration::from_millis(100));
     }
 
-    println!("stopping recording...");
+    println!("\nstopping recording...");
     proc.stop(Duration::from_secs(5))
         .map_err(|e| format!("failed to stop ffmpeg: {e}"))?;
     println!("saved {}", output_path.display());
     Ok(())
+}
+
+fn print_status(line: &str) {
+    print!("\r{line}   ");
+    let _ = io::stdout().flush();
 }
 
 fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
@@ -181,18 +208,29 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
 
     let mut proc = FfmpegProcess::spawn(cfg, mode.clone())
         .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+    let mut last_print = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+            println!();
+            for line in proc.stderr_tail() {
+                eprintln!("ffmpeg: {line}");
+            }
             eprintln!("ffmpeg exited ({status}), restarting replay buffer...");
             thread::sleep(Duration::from_secs(1));
             proc = FfmpegProcess::spawn(cfg, mode.clone())
                 .map_err(|e| format!("failed to restart ffmpeg: {e}"))?;
         }
 
+        if last_print.elapsed() >= Duration::from_millis(500) {
+            print_status(&proc.stats().format_line("BUF"));
+            last_print = Instant::now();
+        }
+
         while let Ok(ev) = hotkeys.rx.try_recv() {
             match ev {
                 HotkeyEvent::SaveClip => {
+                    println!();
                     match replay::save_clip(
                         &replay_dir,
                         &clip_dir,
@@ -204,7 +242,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                     }
                 }
                 HotkeyEvent::StartStop => {
-                    println!("stopping replay buffer...");
+                    println!("\nstopping replay buffer...");
                     let _ = proc.stop(Duration::from_secs(5));
                     return Ok(());
                 }
@@ -213,6 +251,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         thread::sleep(Duration::from_millis(100));
     }
 
+    println!();
     let _ = proc.stop(Duration::from_secs(5));
     Ok(())
 }
@@ -226,15 +265,24 @@ fn run_stream(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
 
     let mut proc = FfmpegProcess::spawn(cfg, RunMode::Stream { rtmp_target: target })
         .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+    let mut last_print = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+            println!();
+            for line in proc.stderr_tail() {
+                eprintln!("ffmpeg: {line}");
+            }
             return Err(format!("stream ended ({status})"));
+        }
+        if last_print.elapsed() >= Duration::from_millis(500) {
+            print_status(&proc.stats().format_line("LIVE"));
+            last_print = Instant::now();
         }
         thread::sleep(Duration::from_millis(100));
     }
 
-    println!("stopping stream...");
+    println!("\nstopping stream...");
     proc.stop(Duration::from_secs(5))
         .map_err(|e| format!("failed to stop ffmpeg: {e}"))?;
     Ok(())

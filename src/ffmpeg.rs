@@ -1,9 +1,34 @@
 use crate::config::{CaptureConfig, Config, VideoConfig};
-use std::io::{self, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default)]
+pub struct ProgressStats {
+    pub fps: f64,
+    pub bitrate_kbps: f64,
+    pub total_bytes: u64,
+    pub out_time_ms: u64,
+}
+
+impl ProgressStats {
+    /// Format a compact single-line status string.
+    pub fn format_line(&self, label: &str) -> String {
+        let secs = self.out_time_ms / 1000;
+        let mins = secs / 60;
+        let rem_secs = secs % 60;
+        let mb = self.total_bytes as f64 / (1024.0 * 1024.0);
+        let mbps = self.bitrate_kbps / 1000.0;
+        format!(
+            "[{label} {mins:02}:{rem_secs:02}] {:>5.1} fps | {:>5.1} Mbps | {:>6.1} MB",
+            self.fps, mbps, mb
+        )
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum RunMode {
@@ -22,19 +47,103 @@ pub enum RunMode {
 
 pub struct FfmpegProcess {
     child: Child,
+    stats: Arc<Mutex<ProgressStats>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl FfmpegProcess {
     /// Spawn ffmpeg for the given mode and config.
     pub fn spawn(cfg: &Config, mode: RunMode) -> io::Result<Self> {
-        let args = build_args(cfg, &mode);
-        let child = Command::new("ffmpeg")
+        let mut args = build_args(cfg, &mode);
+        // Emit machine-readable progress to stdout while keeping stderr quiet unless it errors.
+        args.splice(2..2, [
+            "-nostats".to_string(),
+            "-progress".to_string(),
+            "pipe:1".to_string(),
+        ]);
+
+        let mut child = Command::new("ffmpeg")
             .args(&args)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()?;
-        Ok(Self { child })
+
+        let stats = Arc::new(Mutex::new(ProgressStats::default()));
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(32)));
+
+        if let Some(stdout) = child.stdout.take() {
+            let stats_ref = Arc::clone(&stats);
+            thread::spawn(move || {
+                let reader = BufReader::new(stdout);
+                let mut current = ProgressStats::default();
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some((k, v)) = line.split_once('=') {
+                        match k.trim() {
+                            "fps" => {
+                                if let Ok(val) = v.trim().parse::<f64>() {
+                                    current.fps = val;
+                                }
+                            }
+                            "total_size" => {
+                                if let Ok(val) = v.trim().parse::<u64>() {
+                                    current.total_bytes = val;
+                                }
+                            }
+                            "out_time_us" => {
+                                if let Ok(val) = v.trim().parse::<u64>() {
+                                    current.out_time_ms = val / 1000;
+                                }
+                            }
+                            "bitrate" => {
+                                let cleaned = v.trim().trim_end_matches("kbits/s");
+                                if let Ok(val) = cleaned.parse::<f64>() {
+                                    current.bitrate_kbps = val;
+                                }
+                            }
+                            "progress" => {
+                                if let Ok(mut guard) = stats_ref.lock() {
+                                    *guard = current.clone();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        }
+
+        if let Some(stderr) = child.stderr.take() {
+            let tail_ref = Arc::clone(&stderr_tail);
+            thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut guard) = tail_ref.lock() {
+                        if guard.len() >= 25 {
+                            guard.pop_front();
+                        }
+                        guard.push_back(line);
+                    }
+                }
+            });
+        }
+
+        Ok(Self {
+            child,
+            stats,
+            stderr_tail,
+        })
+    }
+
+    pub fn stats(&self) -> ProgressStats {
+        self.stats.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Check if the child has exited without blocking.
@@ -166,6 +275,8 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
         let mut opts = vec![
             format!("max_framerate={}", cap.framerate),
             format!("capture_cursor={}", if cap.capture_cursor { 1 } else { 0 }),
+            "width=-8".to_string(),
+            "height=-8".to_string(),
         ];
         if !cap.window_exe.trim().is_empty() {
             opts.push(format!("window_exe='{}'", escape_filter_val(cap.window_exe.trim())));
@@ -295,7 +406,7 @@ mod tests {
             },
         );
         let joined = args.join(" ");
-        assert!(joined.contains("gfxcapture=max_framerate=60:capture_cursor=1:window_exe='^game\\\\.exe$'[v]"));
+        assert!(joined.contains("gfxcapture=max_framerate=60:capture_cursor=1:width=-8:height=-8:window_exe='^game\\\\.exe$'[v]"));
     }
 
     #[test]
