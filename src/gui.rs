@@ -195,6 +195,21 @@ impl RecApp {
         if desired == self.active_hotkeys && self.hotkeys.is_some() {
             return;
         }
+        // Validate non-empty hotkey specs before dropping the active listener.
+        for (label, spec) in [
+            ("start_stop", &desired.0),
+            ("save_clip", &desired.1),
+            ("screenshot", &desired.2),
+            ("bookmark", &desired.3),
+        ] {
+            if !spec.trim().is_empty() {
+                if let Err(e) = crate::hotkeys::parse_hotkey(spec) {
+                    self.log(format!("Invalid {label} hotkey '{spec}': {e}"));
+                    self.status_banner = format!("Hotkey error: {e}");
+                    return;
+                }
+            }
+        }
         // Drop old listener first so Win32 hotkeys are unregistered before re-registering.
         self.hotkeys = None;
         match HotkeyListener::start_with_wakeup(
@@ -560,6 +575,9 @@ impl RecApp {
                 }
                 Ok(None) => {
                     self.last_stats = p.stats();
+                    if let Some(err) = p.take_audio_error() {
+                        self.log(err);
+                    }
                     if self.last_stats.out_time_ms != self.last_out_time_ms
                         || self.last_stats.fps > 0.0
                     {
@@ -939,9 +957,10 @@ impl RecApp {
                             .speed(0.5)
                             .range(0.1..=86400.0),
                     );
+                    let valid_range = self.trim_end > self.trim_start && self.trim_start >= 0.0;
                     let busy = self.job_rx.is_some();
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Export Trim"))
+                        .add_enabled(!busy && valid_range, egui::Button::new("Export Trim"))
                         .clicked()
                     {
                         let start = self.trim_start;
@@ -956,6 +975,9 @@ impl RecApp {
                             let _ = tx.send(crate::compress::trim_clip(&p, start, end));
                             wake();
                         });
+                    }
+                    if !valid_range {
+                        ui.colored_label(egui::Color32::RED, "End must be > Start");
                     }
                     if ui.button("Cancel").clicked() {
                         self.trim_target = None;
@@ -1277,10 +1299,16 @@ impl RecApp {
                     });
                     ui.end_row();
 
-                    ui.label("Bitrate / Max:");
+                    ui.label("Bitrate / Max / Buf:");
                     ui.horizontal(|ui| {
                         ui.text_edit_singleline(&mut self.cfg.video.bitrate);
-                        ui.text_edit_singleline(&mut self.cfg.video.max_bitrate);
+                        if ui
+                            .text_edit_singleline(&mut self.cfg.video.max_bitrate)
+                            .changed()
+                        {
+                            self.cfg.video.bufsize = self.cfg.video.max_bitrate.clone();
+                        }
+                        ui.text_edit_singleline(&mut self.cfg.video.bufsize);
                     });
                     ui.end_row();
 
@@ -1471,6 +1499,25 @@ impl RecApp {
 
                     ui.label("RTMP URL:");
                     ui.text_edit_singleline(&mut self.cfg.stream.rtmp_url);
+                    ui.end_row();
+
+                    ui.label("Stream bitrate / Max:");
+                    ui.horizontal(|ui| {
+                        ui.text_edit_singleline(&mut self.cfg.stream.bitrate);
+                        if ui
+                            .text_edit_singleline(&mut self.cfg.stream.max_bitrate)
+                            .changed()
+                        {
+                            self.cfg.stream.bufsize = self.cfg.stream.max_bitrate.clone();
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Stream GOP / Audio:");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut self.cfg.stream.gop).range(1..=1200));
+                        ui.text_edit_singleline(&mut self.cfg.stream.audio_bitrate);
+                    });
                     ui.end_row();
 
                     ui.label("Stream key:");

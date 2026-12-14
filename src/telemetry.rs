@@ -16,6 +16,7 @@ pub struct TelemetrySnapshot {
 
 pub struct TelemetryMonitor {
     sys: System,
+    watch_sys: System,
     self_pid: Pid,
     #[cfg(windows)]
     gpu_pdh: Option<GpuPdh>,
@@ -23,11 +24,19 @@ pub struct TelemetryMonitor {
 
 impl TelemetryMonitor {
     pub fn new() -> Self {
-        let mut sys = System::new_all().expect("failed to initialize sysinfo::System");
-        sys.refresh_all();
+        let mut sys = System::new().expect("failed to initialize sysinfo::System");
+        let watch_sys = System::new().expect("failed to initialize sysinfo::System");
         let self_pid = Pid::from_u32(std::process::id());
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[self_pid]),
+            true,
+            ProcessRefreshKind::everything(),
+        );
         Self {
             sys,
+            watch_sys,
             self_pid,
             #[cfg(windows)]
             gpu_pdh: GpuPdh::new(),
@@ -100,14 +109,24 @@ impl TelemetryMonitor {
         if exes.is_empty() {
             return false;
         }
-        self.sys.refresh_processes_specifics(
+        self.watch_sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
             ProcessRefreshKind::nothing(),
         );
-        self.sys.processes().values().any(|proc_| {
+        self.watch_sys.processes().values().any(|proc_| {
             let name = proc_.name().to_string_lossy();
-            exes.iter().any(|w| w.eq_ignore_ascii_case(&name))
+            exes.iter().any(|w| {
+                let w = w.trim();
+                if w.is_empty() {
+                    return false;
+                }
+                if name.eq_ignore_ascii_case(w) {
+                    return true;
+                }
+                !w.to_ascii_lowercase().ends_with(".exe")
+                    && name.eq_ignore_ascii_case(&format!("{w}.exe"))
+            })
         })
     }
 }

@@ -1,27 +1,49 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub struct LoopbackPipe {
     pub input_url: String,
     peak_bits: Arc<AtomicU32>,
+    last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LoopbackPipe {
-    pub fn peak_db(&self) -> f32 {
-        let amp = f32::from_bits(self.peak_bits.load(Ordering::Relaxed));
-        if amp <= 1e-3 {
-            -60.0
-        } else {
-            (20.0 * amp.log10()).clamp(-60.0, 0.0)
+    /// Read the peak amplitude since the last call and decay it so transients
+    /// are never missed between UI repaints.
+    pub fn take_peak_db(&self) -> f32 {
+        let mut cur = self.peak_bits.load(Ordering::Relaxed);
+        loop {
+            let amp = f32::from_bits(cur);
+            let decayed = (amp * 0.5).to_bits();
+            match self.peak_bits.compare_exchange_weak(
+                cur,
+                decayed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return if amp <= 1e-3 {
+                        -60.0
+                    } else {
+                        (20.0 * amp.log10()).clamp(-60.0, 0.0)
+                    };
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|mut g| g.take())
+    }
+
     /// Start a loopback-only TCP audio stream + WASAPI loopback thread that
     /// sends 48 kHz stereo f32le PCM to FFmpeg.
     #[cfg(windows)]
@@ -38,6 +60,8 @@ impl LoopbackPipe {
         let input_url = format!("tcp://127.0.0.1:{}", addr.port());
         let peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let peak_ref = Arc::clone(&peak_bits);
+        let last_error = Arc::new(Mutex::new(None));
+        let err_ref = Arc::clone(&last_error);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_ref = Arc::clone(&stop);
 
@@ -52,7 +76,9 @@ impl LoopbackPipe {
                         thread::sleep(Duration::from_millis(10));
                     }
                     Err(e) => {
-                        eprintln!("audio loopback accept error: {e}");
+                        if let Ok(mut g) = err_ref.lock() {
+                            *g = Some(format!("audio loopback accept error: {e}"));
+                        }
                         return;
                     }
                 }
@@ -61,13 +87,18 @@ impl LoopbackPipe {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_nodelay(true);
             if let Err(e) = stream_loopback_to_writer(&mut stream, &stop_ref, &peak_ref) {
-                eprintln!("wasapi loopback ended: {e}");
+                if !stop_ref.load(Ordering::SeqCst) {
+                    if let Ok(mut g) = err_ref.lock() {
+                        *g = Some(format!("wasapi loopback error: {e}"));
+                    }
+                }
             }
         });
 
         Ok(Self {
             input_url,
             peak_bits,
+            last_error,
             stop,
             handle: Some(handle),
         })
@@ -84,6 +115,26 @@ impl Drop for LoopbackPipe {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn update_peak_max(peak_bits: &AtomicU32, amp: f32) {
+    let mut cur = peak_bits.load(Ordering::Relaxed);
+    loop {
+        let cur_amp = f32::from_bits(cur);
+        if amp <= cur_amp {
+            break;
+        }
+        match peak_bits.compare_exchange_weak(
+            cur,
+            amp.to_bits(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
         }
     }
 }
@@ -127,7 +178,8 @@ fn stream_loopback_to_writer<W: Write>(
 
     let bytes_per_frame = desired_format.get_blockalign() as usize; // 8 bytes (2 * f32)
     let mut queue: VecDeque<u8> = VecDeque::with_capacity(48000 * bytes_per_frame);
-    let mut last_write = Instant::now();
+    let mut stream_start = Instant::now();
+    let mut frames_sent: u64 = 0;
 
     while !stop.load(Ordering::SeqCst) {
         if let Err(e) = capture_client.read_from_device_to_deque(&mut queue) {
@@ -144,24 +196,26 @@ fn stream_loopback_to_writer<W: Write>(
                     max_amp = s;
                 }
             }
-            peak_bits.store(max_amp.to_bits(), Ordering::Relaxed);
+            update_peak_max(peak_bits, max_amp);
             if !write_chunk(writer, &chunk, stop) {
                 break;
             }
-            last_write = Instant::now();
-        } else if last_write.elapsed() > Duration::from_secs(1) {
-            peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-            last_write = Instant::now();
-            thread::sleep(Duration::from_millis(5));
+            frames_sent += (chunk.len() / bytes_per_frame) as u64;
         } else {
-            let elapsed_ms = last_write.elapsed().as_millis().min(200) as usize;
-            if elapsed_ms >= 10 {
-                peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                let silence = vec![0u8; elapsed_ms * 48 * bytes_per_frame];
+            let target_frames = (stream_start.elapsed().as_secs_f64() * 48_000.0) as u64;
+            let behind = target_frames.saturating_sub(frames_sent);
+            if behind > 48_000 {
+                // Re-anchor after system sleep or long stall rather than bursting silence.
+                stream_start = Instant::now();
+                frames_sent = 0;
+                thread::sleep(Duration::from_millis(5));
+            } else if behind >= 480 {
+                let emit_frames = behind.min(9_600) as usize;
+                let silence = vec![0u8; emit_frames * bytes_per_frame];
                 if !write_chunk(writer, &silence, stop) {
                     break;
                 }
-                last_write += Duration::from_millis(elapsed_ms as u64);
+                frames_sent += emit_frames as u64;
             } else {
                 thread::sleep(Duration::from_millis(5));
             }

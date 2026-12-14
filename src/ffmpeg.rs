@@ -69,6 +69,8 @@ pub struct FfmpegProcess {
 impl FfmpegProcess {
     /// Spawn ffmpeg for the given mode and config.
     pub fn spawn(cfg: &Config, mode: RunMode) -> io::Result<Self> {
+        validate_capture_config(&cfg.capture)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let loopback = if cfg.audio.enabled && cfg.audio.desktop_loopback {
             Some(LoopbackPipe::start().map_err(|e| io::Error::other(e))?)
         } else {
@@ -166,7 +168,11 @@ impl FfmpegProcess {
     }
 
     pub fn audio_peak_db(&self) -> Option<f32> {
-        self._loopback.as_ref().map(|p| p.peak_db())
+        self._loopback.as_ref().map(|p| p.take_peak_db())
+    }
+
+    pub fn take_audio_error(&self) -> Option<String> {
+        self._loopback.as_ref().and_then(|p| p.take_error())
     }
 
     pub fn stats(&self) -> ProgressStats {
@@ -259,6 +265,8 @@ pub fn build_args_with_pipe(
 
     if let Some(pipe_path) = loopback_pipe.filter(|_| has_loopback) {
         args.extend([
+            "-thread_queue_size".into(),
+            "512".into(),
             "-f".into(),
             "f32le".into(),
             "-ar".into(),
@@ -271,10 +279,16 @@ pub fn build_args_with_pipe(
     }
 
     if has_mic {
-        args.push("-f".into());
-        args.push("dshow".into());
-        args.push("-i".into());
-        args.push(format!("audio={}", cfg.audio.device.trim()));
+        args.extend([
+            "-thread_queue_size".into(),
+            "512".into(),
+            "-rtbufsize".into(),
+            "100M".into(),
+            "-f".into(),
+            "dshow".into(),
+            "-i".into(),
+            format!("audio={}", cfg.audio.device.trim()),
+        ]);
     }
 
     let mut filter_parts = vec![format!("{filter}[v]")];
@@ -343,8 +357,13 @@ pub fn build_args_with_pipe(
             segment_seconds,
             wrap_count,
         } => {
-            // Use shorter GOP aligned with segment duration so segment cuts stay accurate.
-            let replay_gop = (cfg.capture.framerate * (*segment_seconds).min(2)).max(1);
+            // Align GOP to a divisor of segment_seconds (1s for odd, 2s for even).
+            let gop_secs = if *segment_seconds > 0 && *segment_seconds % 2 == 0 {
+                2
+            } else {
+                1
+            };
+            let replay_gop = (cfg.capture.framerate * gop_secs).max(1);
             append_video_args(&mut args, &cfg.video, replay_gop);
             if has_audio {
                 append_audio_args(&mut args, &cfg.audio.bitrate, None);
@@ -391,6 +410,16 @@ pub fn build_args_with_pipe(
     args
 }
 
+fn validate_capture_config(cap: &CaptureConfig) -> Result<(), String> {
+    if cap.mode.eq_ignore_ascii_case("window")
+        && cap.window_exe.trim().is_empty()
+        && cap.window_title.trim().is_empty()
+    {
+        return Err("window capture mode requires window_exe or window_title".into());
+    }
+    Ok(())
+}
+
 fn build_capture_filter(cap: &CaptureConfig) -> String {
     let base = if cap.mode.eq_ignore_ascii_case("window") {
         let mut opts = vec![
@@ -399,6 +428,9 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
             "width=-8".to_string(),
             "height=-8".to_string(),
         ];
+        if cap.hdr_tonemap {
+            opts.push("output_fmt=16bit".to_string());
+        }
         if !cap.window_exe.trim().is_empty() {
             opts.push(format!(
                 "window_exe='{}'",
@@ -412,6 +444,13 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
             ));
         }
         format!("gfxcapture={}", opts.join(":"))
+    } else if cap.hdr_tonemap {
+        format!(
+            "gfxcapture=monitor_idx={}:max_framerate={}:capture_cursor={}:output_fmt=16bit",
+            cap.monitor_index,
+            cap.framerate,
+            if cap.capture_cursor { 1 } else { 0 }
+        )
     } else {
         format!(
             "vsrc_amf=monitor_index={}:framerate={}:capture_mode={}",
@@ -429,7 +468,9 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
 }
 
 fn escape_filter_val(val: &str) -> String {
-    val.replace('\\', "\\\\").replace('\'', r"'\''")
+    val.replace('\\', "\\\\")
+        .replace(':', "\\:")
+        .replace('\'', r"'\\\''")
 }
 
 fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
@@ -473,7 +514,7 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
             "-max_b_frames".into(),
             v.b_frames.to_string(),
             "-bf".into(),
-            v.bf_pattern.to_string(),
+            v.bf_pattern.min(v.b_frames).to_string(),
             "-aq_mode".into(),
             v.aq_mode.clone(),
             "-pa_paq_mode".into(),
@@ -539,8 +580,15 @@ pub fn format_command_preview(cfg: &Config) -> String {
     let quoted: Vec<String> = args
         .into_iter()
         .map(|a| {
-            if a.contains(' ') || a.contains(';') || a.contains('[') {
-                format!("\"{a}\"")
+            let needs_quote = a.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        ';' | '[' | ']' | '<' | '>' | '&' | '|' | '^' | '(' | ')' | '"'
+                    )
+            });
+            if needs_quote {
+                format!("\"{}\"", a.replace('"', r#"\""#))
             } else {
                 a
             }
@@ -551,6 +599,7 @@ pub fn format_command_preview(cfg: &Config) -> String {
 
 /// Capture a single PNG screenshot using the configured capture source.
 pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, String> {
+    validate_capture_config(&cfg.capture)?;
     let out_path = match out {
         Some(p) => {
             if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -575,20 +624,29 @@ pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, St
     };
 
     // Always use gfxcapture for PNG screenshots because d3d11 frames support hwdownload.
-    let mut shot_cap = cfg.capture.clone();
-    if !shot_cap.mode.eq_ignore_ascii_case("window") {
-        shot_cap.mode = "window".into();
-        shot_cap.window_exe.clear();
-        shot_cap.window_title.clear();
-    }
-    let mut base = build_capture_filter(&shot_cap);
-    if !cfg.capture.mode.eq_ignore_ascii_case("window") {
-        base = base.replacen(
-            "gfxcapture=",
-            &format!("gfxcapture=monitor_idx={}:", cfg.capture.monitor_index),
-            1,
-        );
-    }
+    let base = if cfg.capture.mode.eq_ignore_ascii_case("window") {
+        build_capture_filter(&cfg.capture)
+    } else {
+        let mut opts = vec![
+            format!("monitor_idx={}", cfg.capture.monitor_index),
+            format!("max_framerate={}", cfg.capture.framerate),
+            format!(
+                "capture_cursor={}",
+                if cfg.capture.capture_cursor { 1 } else { 0 }
+            ),
+        ];
+        if cfg.capture.hdr_tonemap {
+            opts.push("output_fmt=16bit".to_string());
+        }
+        let b = format!("gfxcapture={}", opts.join(":"));
+        if cfg.capture.hdr_tonemap {
+            format!(
+                "{b},hwdownload,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12"
+            )
+        } else {
+            b
+        }
+    };
     let filter = if cfg.capture.hdr_tonemap {
         format!("{base},format=rgb24[v]")
     } else {
@@ -758,10 +816,10 @@ mod tests {
     }
 
     #[test]
-    fn escapes_single_quote_in_window_title() {
+    fn escapes_single_quote_and_colon_in_window_title() {
         let mut cfg = Config::default();
         cfg.capture.mode = "window".into();
-        cfg.capture.window_title = "Baldur's Gate 3".into();
+        cfg.capture.window_title = "Baldur's Gate 3: Act 1".into();
         let args = build_args(
             &cfg,
             &RunMode::Record {
@@ -769,6 +827,21 @@ mod tests {
             },
         );
         let joined = args.join(" ");
-        assert!(joined.contains(r"window_title='Baldur'\''s Gate 3'"));
+        assert!(joined.contains(r"window_title='Baldur'\\\''s Gate 3\: Act 1'"));
+    }
+
+    #[test]
+    fn clamps_bf_pattern_to_b_frames() {
+        let mut cfg = Config::default();
+        cfg.video.b_frames = 0;
+        cfg.video.bf_pattern = 2;
+        let args = build_args(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("recordings/nob.mkv"),
+            },
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-max_b_frames 0 -bf 0"));
     }
 }

@@ -44,11 +44,12 @@ pub fn save_clip(
         return Err("no replay segments found yet".into());
     }
 
-    // Drop the newest segment if it is still being written right now.
+    // Drop the newest segment if it may still be actively written/buffered by ffmpeg.
     let now = SystemTime::now();
+    let safe_age = Duration::from_secs(segment_seconds.max(1) as u64 + 1);
     if segments.len() > 1 {
         if let Some((_, modified)) = segments.last() {
-            if now.duration_since(*modified).unwrap_or_default() < Duration::from_millis(600) {
+            if now.duration_since(*modified).unwrap_or_default() < safe_age {
                 segments.pop();
             }
         }
@@ -92,7 +93,7 @@ pub fn save_clip(
 
     fs::write(&list_path, list_body).map_err(|e| format!("failed to write concat list: {e}"))?;
 
-    let status = ffmpeg_command()
+    let out = ffmpeg_command()
         .args([
             "-y",
             "-hide_banner",
@@ -107,13 +108,18 @@ pub fn save_clip(
         .arg(&list_path)
         .args(["-map", "0", "-c", "copy"])
         .arg(&out_path)
-        .status()
+        .output()
         .map_err(|e| format!("failed to run ffmpeg concat: {e}"))?;
 
     let _ = fs::remove_file(&list_path);
 
-    if !status.success() {
-        return Err(format!("ffmpeg concat exited with {status}"));
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "ffmpeg concat exited with {}: {}",
+            out.status,
+            err.trim()
+        ));
     }
 
     Ok(out_path)

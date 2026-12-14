@@ -433,6 +433,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
             }
             eprintln!("ffmpeg exited ({status}), restarting replay buffer...");
             thread::sleep(Duration::from_secs(1));
+            replay::clear_segments(&replay_dir);
             proc = FfmpegProcess::spawn(cfg, mode.clone())
                 .map_err(|e| format!("failed to restart ffmpeg: {e}"))?;
             spawned_at = Instant::now();
@@ -580,6 +581,9 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some((proc, path)) = active.as_mut() {
             if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+                for line in proc.stderr_tail() {
+                    eprintln!("ffmpeg: {line}");
+                }
                 eprintln!("recording {} ended ({status})", path.display());
                 active = None;
             }
