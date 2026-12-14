@@ -54,6 +54,14 @@ enum Commands {
     Replay,
     /// Save a clip right now from an active replay buffer directory
     Clip,
+    /// Capture a single PNG screenshot using the configured capture source
+    Screenshot {
+        /// Optional output PNG path
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// Print the exact FFmpeg command line that would be run for recording
+    DryRun,
     /// Stream to RTMP endpoint configured in rec.toml
     Stream,
     /// Idle listener: toggle recording with start_stop hotkey
@@ -119,6 +127,15 @@ fn run() -> Result<(), String> {
             println!("saved clip -> {}", path.display());
             Ok(())
         }
+        Commands::Screenshot { out } => {
+            let path = ffmpeg::take_screenshot(&cfg, out)?;
+            println!("saved screenshot -> {}", path.display());
+            Ok(())
+        }
+        Commands::DryRun => {
+            println!("{}", ffmpeg::format_command_preview(&cfg));
+            Ok(())
+        }
         Commands::Stream => run_stream(&cfg, &stop_flag),
         Commands::Watch => run_watch(&cfg, &stop_flag),
         Commands::Gui { .. } | Commands::Devices | Commands::Init => unreachable!(),
@@ -158,7 +175,12 @@ fn run_record(
     )
     .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
 
-    let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip).ok();
+    let hotkeys = HotkeyListener::start(
+        &cfg.hotkeys.start_stop,
+        &cfg.hotkeys.save_clip,
+        &cfg.hotkeys.screenshot,
+    )
+    .ok();
     let mut telemetry = TelemetryMonitor::new();
     let deadline = duration.map(|s| Instant::now() + Duration::from_secs(s));
     let mut last_print = Instant::now();
@@ -226,7 +248,11 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         wrap_count,
     };
 
-    let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip)?;
+    let hotkeys = HotkeyListener::start(
+        &cfg.hotkeys.start_stop,
+        &cfg.hotkeys.save_clip,
+        &cfg.hotkeys.screenshot,
+    )?;
     println!(
         "replay buffer active ({}s). Press {} to save clip, Ctrl+C to quit.",
         cfg.output.replay_buffer_seconds, cfg.hotkeys.save_clip
@@ -272,6 +298,11 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                     let _ = proc.stop(Duration::from_secs(5));
                     return Ok(());
                 }
+                HotkeyEvent::Screenshot => {
+                    if let Ok(path) = ffmpeg::take_screenshot(cfg, None) {
+                        println!("\nsaved screenshot -> {}", path.display());
+                    }
+                }
             }
         }
         thread::sleep(Duration::from_millis(100));
@@ -315,7 +346,11 @@ fn run_stream(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
 }
 
 fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
-    let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip)?;
+    let hotkeys = HotkeyListener::start(
+        &cfg.hotkeys.start_stop,
+        &cfg.hotkeys.save_clip,
+        &cfg.hotkeys.screenshot,
+    )?;
     println!(
         "watching for hotkey {} (Ctrl+C to quit)...",
         cfg.hotkeys.start_stop

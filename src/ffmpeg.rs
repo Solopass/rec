@@ -459,6 +459,82 @@ pub fn list_dshow_audio_devices() -> Vec<String> {
     devices
 }
 
+/// Format the exact ffmpeg command line for the current Record config.
+pub fn format_command_preview(cfg: &Config) -> String {
+    let args = build_args(
+        cfg,
+        &RunMode::Record {
+            output_path: PathBuf::from(&cfg.output.record_dir).join("preview.mkv"),
+        },
+    );
+    let quoted: Vec<String> = args
+        .into_iter()
+        .map(|a| {
+            if a.contains(' ') || a.contains(';') || a.contains('[') {
+                format!("\"{a}\"")
+            } else {
+                a
+            }
+        })
+        .collect();
+    format!("ffmpeg {}", quoted.join(" "))
+}
+
+/// Capture a single PNG screenshot using the configured capture source.
+pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, String> {
+    let dir = std::path::Path::new(&cfg.output.screenshot_dir);
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let out_path = out.unwrap_or_else(|| {
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+        dir.join(format!("shot_{stamp}.png"))
+    });
+
+    // Always use gfxcapture for PNG screenshots because d3d11 frames support hwdownload.
+    let mut shot_cap = cfg.capture.clone();
+    if !shot_cap.mode.eq_ignore_ascii_case("window") {
+        shot_cap.mode = "window".into();
+        shot_cap.window_exe.clear();
+        shot_cap.window_title.clear();
+    }
+    let mut base = build_capture_filter(&shot_cap);
+    if !cfg.capture.mode.eq_ignore_ascii_case("window") {
+        base = base.replacen(
+            "gfxcapture=",
+            &format!("gfxcapture=monitor_idx={}:", cfg.capture.monitor_index),
+            1,
+        );
+    }
+    let filter = if cfg.capture.hdr_tonemap {
+        format!("{base},format=rgb24[v]")
+    } else {
+        format!("{base},hwdownload,format=bgra,format=rgb24[v]")
+    };
+
+    let output = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-filter_complex",
+            &filter,
+            "-map",
+            "[v]",
+            "-frames:v",
+            "1",
+        ])
+        .arg(&out_path)
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("screenshot failed: {}", err.trim()));
+    }
+    Ok(out_path)
+}
+
 /// Print DirectShow devices discovered by ffmpeg.
 pub fn print_dshow_devices() -> io::Result<()> {
     let output = Command::new("ffmpeg")

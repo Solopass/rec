@@ -44,6 +44,7 @@ mic_gain_db = 0.0          # mic gain adjustment in dB (-20.0 to +20.0)
 record_dir = "recordings"
 replay_dir = "replay_buffer"
 clip_dir = "clips"
+screenshot_dir = "screenshots"
 replay_buffer_seconds = 30
 replay_segment_seconds = 5
 audio_cues = true          # subtle beep on start/stop/clip save
@@ -64,3 +65,4 @@ audio_bitrate = "128k"
 [hotkeys]
 start_stop = "Ctrl+Shift+R"
 save_clip = "Ctrl+Shift+C"
+screenshot = "Ctrl+Shift+S"

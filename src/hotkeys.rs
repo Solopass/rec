@@ -5,6 +5,7 @@ use std::thread::{self, JoinHandle};
 pub enum HotkeyEvent {
     StartStop,
     SaveClip,
+    Screenshot,
 }
 
 pub struct HotkeyListener {
@@ -76,7 +77,7 @@ fn parse_vk(key: &str) -> Result<u32, String> {
 
 #[cfg(windows)]
 impl HotkeyListener {
-    pub fn start(start_stop: &str, save_clip: &str) -> Result<Self, String> {
+    pub fn start(start_stop: &str, save_clip: &str, screenshot: &str) -> Result<Self, String> {
         use std::sync::mpsc::channel;
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
@@ -84,6 +85,11 @@ impl HotkeyListener {
 
         let (m1, k1) = parse_hotkey(start_stop)?;
         let (m2, k2) = parse_hotkey(save_clip)?;
+        let hk3 = if screenshot.trim().is_empty() {
+            None
+        } else {
+            Some(parse_hotkey(screenshot)?)
+        };
         let (tx, rx) = mpsc::channel();
         let (tid_tx, tid_rx) = channel::<Result<u32, String>>();
 
@@ -91,12 +97,19 @@ impl HotkeyListener {
             let tid = GetCurrentThreadId();
             let ok1 = RegisterHotKey(std::ptr::null_mut(), 1, m1, k1) != 0;
             let ok2 = RegisterHotKey(std::ptr::null_mut(), 2, m2, k2) != 0;
-            if !ok1 || !ok2 {
+            let ok3 = match hk3 {
+                Some((m3, k3)) => RegisterHotKey(std::ptr::null_mut(), 3, m3, k3) != 0,
+                None => true,
+            };
+            if !ok1 || !ok2 || !ok3 {
                 if ok1 {
                     UnregisterHotKey(std::ptr::null_mut(), 1);
                 }
                 if ok2 {
                     UnregisterHotKey(std::ptr::null_mut(), 2);
+                }
+                if ok3 && hk3.is_some() {
+                    UnregisterHotKey(std::ptr::null_mut(), 3);
                 }
                 let _ = tid_tx.send(Err("failed to register global hotkey (already in use?)".into()));
                 return;
@@ -109,6 +122,7 @@ impl HotkeyListener {
                     let ev = match msg.wParam {
                         1 => Some(HotkeyEvent::StartStop),
                         2 => Some(HotkeyEvent::SaveClip),
+                        3 => Some(HotkeyEvent::Screenshot),
                         _ => None,
                     };
                     if let Some(ev) = ev {
@@ -121,6 +135,9 @@ impl HotkeyListener {
 
             UnregisterHotKey(std::ptr::null_mut(), 1);
             UnregisterHotKey(std::ptr::null_mut(), 2);
+            if hk3.is_some() {
+                UnregisterHotKey(std::ptr::null_mut(), 3);
+            }
         });
 
         let thread_id = tid_rx
@@ -150,7 +167,7 @@ impl Drop for HotkeyListener {
 
 #[cfg(not(windows))]
 impl HotkeyListener {
-    pub fn start(_start_stop: &str, _save_clip: &str) -> Result<Self, String> {
+    pub fn start(_start_stop: &str, _save_clip: &str, _screenshot: &str) -> Result<Self, String> {
         let (_tx, rx) = mpsc::channel();
         Ok(Self { rx, handle: None })
     }

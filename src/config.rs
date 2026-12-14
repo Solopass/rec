@@ -66,6 +66,7 @@ pub struct OutputConfig {
     pub record_dir: String,
     pub replay_dir: String,
     pub clip_dir: String,
+    pub screenshot_dir: String,
     pub replay_buffer_seconds: u32,
     pub replay_segment_seconds: u32,
     pub audio_cues: bool,
@@ -92,6 +93,7 @@ pub struct StreamConfig {
 pub struct HotkeysConfig {
     pub start_stop: String,
     pub save_clip: String,
+    pub screenshot: String,
 }
 
 impl Default for Config {
@@ -166,6 +168,7 @@ impl Default for OutputConfig {
             record_dir: "recordings".into(),
             replay_dir: "replay_buffer".into(),
             clip_dir: "clips".into(),
+            screenshot_dir: "screenshots".into(),
             replay_buffer_seconds: 30,
             replay_segment_seconds: 5,
             audio_cues: true,
@@ -196,6 +199,7 @@ impl Default for HotkeysConfig {
         Self {
             start_stop: "Ctrl+Shift+R".into(),
             save_clip: "Ctrl+Shift+C".into(),
+            screenshot: "Ctrl+Shift+S".into(),
         }
     }
 }

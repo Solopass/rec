@@ -79,13 +79,18 @@ struct RecApp {
 
 impl RecApp {
     fn new(config_path: PathBuf, cfg: Config) -> Self {
-        let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip).ok();
+        let hotkeys = HotkeyListener::start(
+            &cfg.hotkeys.start_stop,
+            &cfg.hotkeys.save_clip,
+            &cfg.hotkeys.screenshot,
+        )
+        .ok();
         let tray = TrayHandle::start().ok();
         let mut logs = VecDeque::with_capacity(40);
         if hotkeys.is_some() {
             logs.push_back(format!(
-                "Hotkeys active: {} (record), {} (clip)",
-                cfg.hotkeys.start_stop, cfg.hotkeys.save_clip
+                "Hotkeys active: {} (record), {} (clip), {} (shot)",
+                cfg.hotkeys.start_stop, cfg.hotkeys.save_clip, cfg.hotkeys.screenshot
             ));
         } else {
             logs.push_back("Note: global hotkeys unavailable (already registered?)".into());
@@ -275,6 +280,26 @@ impl RecApp {
         }
     }
 
+    fn take_screenshot(&mut self) {
+        match ffmpeg::take_screenshot(&self.cfg, None) {
+            Ok(path) => {
+                tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
+                if let Some(t) = &self.tray {
+                    t.show_toast(
+                        self.cfg.output.visual_toast,
+                        "rec",
+                        &format!(
+                            "Screenshot: {}",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                        ),
+                    );
+                }
+                self.log(format!("Saved screenshot -> {}", path.display()));
+            }
+            Err(e) => self.log(format!("Screenshot failed: {e}")),
+        }
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         if let Some(p) = self.proc.as_mut() {
             match p.try_wait() {
@@ -320,6 +345,9 @@ impl RecApp {
                     if self.kind == ActiveKind::Replay {
                         self.save_clip();
                     }
+                }
+                HotkeyEvent::Screenshot => {
+                    self.take_screenshot();
                 }
             }
         }
@@ -420,6 +448,10 @@ impl RecApp {
                 }
             } else if ui.add_enabled(idle, egui::Button::new("Start Stream")).clicked() {
                 self.start_stream();
+            }
+
+            if ui.button("Screenshot").clicked() {
+                self.take_screenshot();
             }
 
             if self.tray.is_some() {
@@ -563,6 +595,11 @@ impl RecApp {
                     }
                     Err(e) => self.status_banner = format!("Error: {e}"),
                 }
+            }
+            if ui.button("Copy FFmpeg Command").clicked() {
+                let cmd = ffmpeg::format_command_preview(&self.cfg);
+                ui.ctx().copy_text(cmd);
+                self.status_banner = "Copied FFmpeg command to clipboard".into();
             }
             if !self.status_banner.is_empty() {
                 ui.label(&self.status_banner);
@@ -765,6 +802,10 @@ impl RecApp {
                     ui.text_edit_singleline(&mut self.cfg.output.clip_dir);
                     ui.end_row();
 
+                    ui.label("Screenshot dir:");
+                    ui.text_edit_singleline(&mut self.cfg.output.screenshot_dir);
+                    ui.end_row();
+
                     ui.label("Replay seconds:");
                     ui.add(egui::DragValue::new(&mut self.cfg.output.replay_buffer_seconds).range(5..=300));
                     ui.end_row();
@@ -811,6 +852,10 @@ impl RecApp {
 
                     ui.label("Save clip hotkey:");
                     ui.text_edit_singleline(&mut self.cfg.hotkeys.save_clip);
+                    ui.end_row();
+
+                    ui.label("Screenshot hotkey:");
+                    ui.text_edit_singleline(&mut self.cfg.hotkeys.screenshot);
                     ui.end_row();
                 });
             });
