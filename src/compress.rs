@@ -43,46 +43,101 @@ pub fn probe_duration_secs(path: &Path) -> Result<f64, String> {
     Ok(secs)
 }
 
+/// Probe the number of audio streams in `path` using ffprobe.
+pub fn probe_audio_stream_count(path: &Path) -> Result<usize, String> {
+    let out = ffmpeg_cmd("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed to run ffprobe: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    Ok(count)
+}
+
 /// Re-encode `input` to fit under `target_mb` (e.g. 10.0 or 25.0 for Discord)
 /// using `h264_amf` + MP4 faststart for maximum embed compatibility.
 pub fn compress_to_target_mb(input: &Path, target_mb: f64) -> Result<PathBuf, String> {
     let duration = probe_duration_secs(input)?;
+    let audio_count = probe_audio_stream_count(input).unwrap_or(1);
 
-    // Leave 8% headroom for MP4 container + VBR overshoot.
-    let usable_bits = target_mb * 0.92 * 8.0 * 1024.0 * 1024.0;
-    let audio_kbps: u32 = if duration > 180.0 { 64 } else { 96 };
+    // Leave 10% headroom for MP4 container + VBR overshoot.
+    let usable_bits = target_mb * 0.90 * 8.0 * 1024.0 * 1024.0;
+    let audio_kbps: u32 = if audio_count == 0 {
+        0
+    } else if duration > 180.0 {
+        64
+    } else {
+        96
+    };
     let total_kbps = usable_bits / (duration * 1000.0);
-    let video_kbps = (total_kbps - audio_kbps as f64).max(200.0) as u32;
-    let max_kbps = (video_kbps as f64 * 1.25) as u32;
+    let video_kbps_raw = total_kbps - audio_kbps as f64;
+    if video_kbps_raw < 150.0 {
+        return Err(format!(
+            "clip is too long ({duration:.0}s) to fit in {target_mb:.0} MB — trim it first"
+        ));
+    }
+    let video_kbps = video_kbps_raw as u32;
+    let max_kbps = (video_kbps as f64 * 1.10) as u32;
 
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     let out_path = parent.join(format!("{stem}_{}mb.mp4", target_mb as u32));
 
-    let out = ffmpeg_cmd("ffmpeg")
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(input)
-        .args([
-            "-c:v",
-            "h264_amf",
-            "-rc",
-            "vbr_peak",
-            "-b:v",
-            &format!("{video_kbps}k"),
-            "-maxrate",
-            &format!("{max_kbps}k"),
-            "-bufsize",
-            &format!("{}k", max_kbps * 2),
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-b:a",
-            &format!("{audio_kbps}k"),
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&out_path)
+    let mut cmd = ffmpeg_cmd("ffmpeg");
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(input);
+
+    if audio_count > 1 {
+        let inputs: String = (0..audio_count).map(|i| format!("[0:a:{i}]")).collect();
+        let filter = format!(
+            "{inputs}amix=inputs={audio_count}:duration=longest:normalize=0,alimiter=limit=0.95:level=false[a]"
+        );
+        cmd.args(["-filter_complex", &filter, "-map", "0:v:0", "-map", "[a]"]);
+    } else if audio_count == 0 {
+        cmd.args(["-map", "0:v:0", "-an"]);
+    } else {
+        cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
+    }
+
+    cmd.args([
+        "-c:v",
+        "h264_amf",
+        "-rc",
+        "vbr_peak",
+        "-b:v",
+        &format!("{video_kbps}k"),
+        "-maxrate",
+        &format!("{max_kbps}k"),
+        "-bufsize",
+        &format!("{}k", max_kbps * 2),
+        "-pix_fmt",
+        "yuv420p",
+    ]);
+    if audio_count > 0 {
+        cmd.args(["-c:a", "aac", "-b:a", &format!("{audio_kbps}k")]);
+    }
+    cmd.args(["-movflags", "+faststart"]).arg(&out_path);
+
+    let out = cmd
         .output()
         .map_err(|e| format!("failed to run ffmpeg compress: {e}"))?;
 
@@ -123,7 +178,7 @@ pub fn trim_clip(input: &Path, start_s: f64, end_s: f64) -> Result<PathBuf, Stri
             "-i",
         ])
         .arg(input)
-        .args(["-c", "copy"])
+        .args(["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"])
         .arg(&out_path)
         .output()
         .map_err(|e| format!("failed to run ffmpeg trim: {e}"))?;

@@ -7,7 +7,7 @@ use crate::tray::{self, CueKind, TrayEvent, TrayHandle};
 use crate::windows_enum::{self, WindowEntry};
 use chrono::{DateTime, Local};
 use eframe::egui;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,6 +27,12 @@ enum ActiveKind {
     Recording,
     Replay,
     Streaming,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaJobKind {
+    Compress,
+    Trim,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +84,7 @@ struct RecApp {
     last_out_time_ms: u64,
     stall_alerted: bool,
     auto_armed: bool,
+    auto_arm_suppressed: bool,
     last_watch_check: Instant,
     watch_exes_text: String,
     logs: VecDeque<String>,
@@ -85,7 +92,11 @@ struct RecApp {
     audio_devices: Vec<String>,
     open_windows: Vec<WindowEntry>,
     media_files: Vec<MediaFile>,
-    compress_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    job_rx: Option<(
+        MediaJobKind,
+        std::sync::mpsc::Receiver<Result<PathBuf, String>>,
+    )>,
+    duration_rx: Option<(PathBuf, std::sync::mpsc::Receiver<Result<f64, String>>)>,
     pending_clip_at: Option<Instant>,
     library_filter: String,
     trim_target: Option<PathBuf>,
@@ -114,13 +125,19 @@ impl RecApp {
         let watch_exes_text = cfg.capture.watch_exes.join(", ");
         let tray = TrayHandle::start_with_wakeup(Some(Arc::clone(&wakeup))).ok();
         let mut logs = VecDeque::with_capacity(40);
-        if hotkeys.is_some() {
+        if let Some(hk) = &hotkeys {
             logs.push_back(format!(
-                "Hotkeys active: {} (record), {} (clip), {} (shot)",
-                cfg.hotkeys.start_stop, cfg.hotkeys.save_clip, cfg.hotkeys.screenshot
+                "Hotkeys active: {} (record), {} (clip), {} (shot), {} (bookmark)",
+                cfg.hotkeys.start_stop,
+                cfg.hotkeys.save_clip,
+                cfg.hotkeys.screenshot,
+                cfg.hotkeys.bookmark
             ));
+            for w in &hk.warnings {
+                logs.push_back(format!("Hotkey warning: {w}"));
+            }
         } else {
-            logs.push_back("Note: global hotkeys unavailable (already registered?)".into());
+            logs.push_back("Note: global hotkeys unavailable".into());
         }
         let audio_devices = ffmpeg::list_dshow_audio_devices();
         let open_windows = windows_enum::list_visible_windows();
@@ -147,6 +164,7 @@ impl RecApp {
             last_out_time_ms: 0,
             stall_alerted: false,
             auto_armed: false,
+            auto_arm_suppressed: false,
             last_watch_check: Instant::now(),
             watch_exes_text,
             logs,
@@ -154,7 +172,8 @@ impl RecApp {
             audio_devices,
             open_windows,
             media_files: Vec::new(),
-            compress_rx: None,
+            job_rx: None,
+            duration_rx: None,
             pending_clip_at: None,
             library_filter: String::new(),
             trim_target: None,
@@ -186,6 +205,9 @@ impl RecApp {
             Some(Arc::clone(&self.wakeup)),
         ) {
             Ok(hk) => {
+                for w in &hk.warnings {
+                    self.log(format!("Hotkey warning: {w}"));
+                }
                 self.hotkeys = Some(hk);
                 self.active_hotkeys = desired;
                 self.log("Updated global hotkeys");
@@ -206,13 +228,20 @@ impl RecApp {
     }
 
     fn refresh_library(&mut self) {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut files = Vec::new();
         collect_media_dir(
-            Path::new(&self.cfg.output.record_dir),
+            &self.cfg.resolve_dir(&self.cfg.output.record_dir),
             "Recording",
+            &mut seen,
             &mut files,
         );
-        collect_media_dir(Path::new(&self.cfg.output.clip_dir), "Clip", &mut files);
+        collect_media_dir(
+            &self.cfg.resolve_dir(&self.cfg.output.clip_dir),
+            "Clip",
+            &mut seen,
+            &mut files,
+        );
         files.sort_by(|a, b| b.modified.cmp(&a.modified));
         self.media_files = files;
     }
@@ -226,7 +255,7 @@ impl RecApp {
         } else {
             None
         };
-        let mut dir = PathBuf::from(&self.cfg.output.record_dir);
+        let mut dir = self.cfg.resolve_dir(&self.cfg.output.record_dir);
         if self.cfg.output.auto_folder_by_app {
             if let Some(s) = &slug {
                 dir = dir.join(s);
@@ -276,7 +305,7 @@ impl RecApp {
         if self.proc.is_some() {
             return;
         }
-        let replay_dir = PathBuf::from(&self.cfg.output.replay_dir);
+        let replay_dir = self.cfg.resolve_dir(&self.cfg.output.replay_dir);
         if let Err(e) = fs::create_dir_all(&replay_dir) {
             self.log(format!("Error creating {}: {e}", replay_dir.display()));
             return;
@@ -335,12 +364,21 @@ impl RecApp {
                 self.active_output = None;
                 self.proc = Some(p);
                 self.kind = ActiveKind::Streaming;
+                self.started_at = Instant::now();
+                self.last_frame_progress = Instant::now();
+                self.last_out_time_ms = 0;
+                self.stall_alerted = false;
             }
             Err(e) => self.log(format!("Failed to start stream: {e}")),
         }
     }
 
     fn stop_active(&mut self) {
+        self.pending_clip_at = None;
+        if self.auto_armed {
+            self.auto_armed = false;
+            self.auto_arm_suppressed = true;
+        }
         if let Some(mut p) = self.proc.take() {
             let _ = p.stop(Duration::from_secs(5));
             tray::play_cue(self.cfg.output.audio_cues, CueKind::Stop);
@@ -353,8 +391,8 @@ impl RecApp {
                 self.log("Stopped");
             }
             let pruned = replay::enforce_storage_cap(
-                Path::new(&self.cfg.output.record_dir),
-                Path::new(&self.cfg.output.clip_dir),
+                &self.cfg.resolve_dir(&self.cfg.output.record_dir),
+                &self.cfg.resolve_dir(&self.cfg.output.clip_dir),
                 self.cfg.output.max_storage_gb,
             );
             if pruned > 0 {
@@ -377,7 +415,7 @@ impl RecApp {
     }
 
     fn save_clip(&mut self) {
-        let replay_dir = PathBuf::from(&self.cfg.output.replay_dir);
+        let replay_dir = self.cfg.resolve_dir(&self.cfg.output.replay_dir);
         let base_clip_dir = PathBuf::from(&self.cfg.output.clip_dir);
         let slug = if self.cfg.output.auto_name_by_app || self.cfg.output.auto_folder_by_app {
             windows_enum::foreground_app_slug()
@@ -430,8 +468,8 @@ impl RecApp {
                 }
                 self.log(format!("Saved clip -> {}", path.display()));
                 let pruned = replay::enforce_storage_cap(
-                    Path::new(&self.cfg.output.record_dir),
-                    &clip_dir,
+                    &self.cfg.resolve_dir(&self.cfg.output.record_dir),
+                    &base_clip_dir,
                     self.cfg.output.max_storage_gb,
                 );
                 if pruned > 0 {
@@ -508,6 +546,7 @@ impl RecApp {
                     self.proc = None;
                     self.kind = ActiveKind::Idle;
                     self.active_output = None;
+                    self.pending_clip_at = None;
                     self.last_stats = ProgressStats::default();
                     if status.success() {
                         self.log("FFmpeg finished cleanly");
@@ -521,7 +560,9 @@ impl RecApp {
                 }
                 Ok(None) => {
                     self.last_stats = p.stats();
-                    if self.last_stats.out_time_ms > self.last_out_time_ms {
+                    if self.last_stats.out_time_ms != self.last_out_time_ms
+                        || self.last_stats.fps > 0.0
+                    {
                         self.last_out_time_ms = self.last_stats.out_time_ms;
                         self.last_frame_progress = Instant::now();
                         self.stall_alerted = false;
@@ -580,6 +621,7 @@ impl RecApp {
             match ev {
                 TrayEvent::ShowWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayEvent::Exit => {
@@ -597,16 +639,46 @@ impl RecApp {
             }
         }
 
-        if let Some(rx) = &self.compress_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.compress_rx = None;
-                match res {
-                    Ok(path) => {
-                        self.log(format!("Compressed -> {}", path.display()));
-                        self.refresh_library();
+        if let Some((kind, rx)) = &self.job_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let kind = *kind;
+                    self.job_rx = None;
+                    match res {
+                        Ok(path) => {
+                            let verb = match kind {
+                                MediaJobKind::Compress => "Compressed",
+                                MediaJobKind::Trim => "Trimmed",
+                            };
+                            self.log(format!("{verb} -> {}", path.display()));
+                            self.refresh_library();
+                        }
+                        Err(e) => self.log(format!("Media job failed: {e}")),
                     }
-                    Err(e) => self.log(format!("Compress failed: {e}")),
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.job_rx = None;
+                    self.log("Media job worker exited unexpectedly");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some((target, rx)) = &self.duration_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let target = target.clone();
+                    self.duration_rx = None;
+                    if self.trim_target.as_ref() == Some(&target) {
+                        if let Ok(secs) = res {
+                            self.trim_end = secs;
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.duration_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -617,16 +689,20 @@ impl RecApp {
             let running = self
                 .telemetry
                 .any_process_running(&self.cfg.capture.watch_exes);
-            if running && self.kind == ActiveKind::Idle {
+            if running && !self.auto_arm_suppressed && self.kind == ActiveKind::Idle {
                 self.log("Watched game detected — auto-arming replay buffer");
                 self.start_replay();
                 if self.kind == ActiveKind::Replay {
                     self.auto_armed = true;
                 }
-            } else if !running && self.auto_armed && self.kind == ActiveKind::Replay {
-                self.log("Watched game exited — stopping auto-armed replay buffer");
-                self.stop_active();
-                self.auto_armed = false;
+            } else if !running {
+                self.auto_arm_suppressed = false;
+                if self.auto_armed && self.kind == ActiveKind::Replay {
+                    self.log("Watched game exited — stopping auto-armed replay buffer");
+                    self.stop_active();
+                    self.auto_armed = false;
+                    self.auto_arm_suppressed = false;
+                }
             }
         }
 
@@ -830,10 +906,10 @@ impl RecApp {
                 self.refresh_library();
             }
             if ui.button("Open Recordings Folder").clicked() {
-                open_in_shell(Path::new(&self.cfg.output.record_dir));
+                open_in_shell(&self.cfg.resolve_dir(&self.cfg.output.record_dir), true);
             }
             if ui.button("Open Clips Folder").clicked() {
-                open_in_shell(Path::new(&self.cfg.output.clip_dir));
+                open_in_shell(&self.cfg.resolve_dir(&self.cfg.output.clip_dir), true);
             }
             ui.separator();
             ui.label("Search:");
@@ -863,7 +939,7 @@ impl RecApp {
                             .speed(0.5)
                             .range(0.1..=86400.0),
                     );
-                    let busy = self.compress_rx.is_some();
+                    let busy = self.job_rx.is_some();
                     if ui
                         .add_enabled(!busy, egui::Button::new("Export Trim"))
                         .clicked()
@@ -872,11 +948,13 @@ impl RecApp {
                         let end = self.trim_end;
                         let p = target.clone();
                         let (tx, rx) = std::sync::mpsc::channel();
-                        self.compress_rx = Some(rx);
+                        let wake = Arc::clone(&self.wakeup);
+                        self.job_rx = Some((MediaJobKind::Trim, rx));
                         self.trim_target = None;
                         self.log(format!("Trimming {name} ({start:.1}s - {end:.1}s)..."));
                         std::thread::spawn(move || {
                             let _ = tx.send(crate::compress::trim_clip(&p, start, end));
+                            wake();
                         });
                     }
                     if ui.button("Cancel").clicked() {
@@ -923,10 +1001,11 @@ impl RecApp {
                         ui.monospace(dt.format("%Y-%m-%d %H:%M").to_string());
                         ui.horizontal(|ui| {
                             if ui.button("Play").clicked() {
-                                open_in_shell(&item.path);
+                                open_in_shell(&item.path, false);
                             }
                             if ui.button("Copy").clicked() {
-                                match tray::copy_file_to_clipboard(&item.path) {
+                                let owner = self.tray.as_ref().and_then(|t| t.hwnd());
+                                match tray::copy_file_to_clipboard(&item.path, owner) {
                                     Ok(()) => {
                                         self.log(format!("Copied {} to clipboard", item.name))
                                     }
@@ -936,10 +1015,17 @@ impl RecApp {
                             if ui.button("Trim").clicked() {
                                 self.trim_target = Some(item.path.clone());
                                 self.trim_start = 0.0;
-                                self.trim_end = crate::compress::probe_duration_secs(&item.path)
-                                    .unwrap_or(10.0);
+                                self.trim_end = 10.0;
+                                let p = item.path.clone();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                let wake = Arc::clone(&self.wakeup);
+                                self.duration_rx = Some((item.path.clone(), rx));
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(crate::compress::probe_duration_secs(&p));
+                                    wake();
+                                });
                             }
-                            let busy = self.compress_rx.is_some();
+                            let busy = self.job_rx.is_some();
                             for mb in [10.0_f64, 25.0_f64] {
                                 if ui
                                     .add_enabled(
@@ -950,7 +1036,8 @@ impl RecApp {
                                 {
                                     let path = item.path.clone();
                                     let (tx, rx) = std::sync::mpsc::channel();
-                                    self.compress_rx = Some(rx);
+                                    let wake = Arc::clone(&self.wakeup);
+                                    self.job_rx = Some((MediaJobKind::Compress, rx));
                                     self.log(format!(
                                         "Compressing {} to {} MB...",
                                         item.name, mb as u32
@@ -959,13 +1046,19 @@ impl RecApp {
                                         let _ = tx.send(crate::compress::compress_to_target_mb(
                                             &path, mb,
                                         ));
+                                        wake();
                                     });
                                 }
                             }
                             if self.delete_confirm.as_ref() == Some(&item.path) {
                                 if ui.button("Confirm").clicked() {
                                     match fs::remove_file(&item.path) {
-                                        Ok(()) => self.log(format!("Deleted {}", item.name)),
+                                        Ok(()) => {
+                                            if self.trim_target.as_ref() == Some(&item.path) {
+                                                self.trim_target = None;
+                                            }
+                                            self.log(format!("Deleted {}", item.name));
+                                        }
                                         Err(e) => self.log(format!("Delete failed: {e}")),
                                     }
                                     self.delete_confirm = None;
@@ -1168,11 +1261,14 @@ impl RecApp {
                         });
                     ui.end_row();
 
-                    let qp_max = if self.cfg.video.codec == "av1_amf" {
+                    let qp_max = if self.cfg.video.codec.eq_ignore_ascii_case("av1_amf") {
                         255
                     } else {
                         51
                     };
+                    self.cfg.video.qp_i = self.cfg.video.qp_i.min(qp_max);
+                    self.cfg.video.qp_p = self.cfg.video.qp_p.min(qp_max);
+                    self.cfg.video.qp_b = self.cfg.video.qp_b.min(qp_max);
                     ui.label("QP (I / P / B):");
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut self.cfg.video.qp_i).range(0..=qp_max));
@@ -1345,9 +1441,12 @@ impl RecApp {
                         .checkbox(&mut self.cfg.output.start_with_windows, "")
                         .changed()
                     {
-                        if let Err(e) =
-                            crate::instance::set_run_at_startup(self.cfg.output.start_with_windows)
-                        {
+                        if let Err(e) = crate::instance::set_run_at_startup(
+                            self.cfg.output.start_with_windows,
+                            &self.config_path,
+                        ) {
+                            self.cfg.output.start_with_windows =
+                                !self.cfg.output.start_with_windows;
                             self.log(format!("Startup setting failed: {e}"));
                             self.status_banner = format!("Startup error: {e}");
                         }
@@ -1399,22 +1498,37 @@ impl RecApp {
     }
 }
 
-fn collect_media_dir(dir: &Path, kind: &'static str, out: &mut Vec<MediaFile>) {
-    collect_media_dir_depth(dir, kind, 0, out);
+fn collect_media_dir(
+    dir: &Path,
+    kind: &'static str,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<MediaFile>,
+) {
+    collect_media_dir_depth(dir, kind, 0, seen, out);
 }
 
-fn collect_media_dir_depth(dir: &Path, kind: &'static str, depth: u8, out: &mut Vec<MediaFile>) {
+fn collect_media_dir_depth(
+    dir: &Path,
+    kind: &'static str,
+    depth: u8,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<MediaFile>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() && depth == 0 {
-            collect_media_dir_depth(&path, kind, 1, out);
+            collect_media_dir_depth(&path, kind, 1, seen, out);
             continue;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext != "mkv" && ext != "mp4" {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(canon) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -1436,8 +1550,13 @@ fn collect_media_dir_depth(dir: &Path, kind: &'static str, depth: u8, out: &mut 
     }
 }
 
-fn open_in_shell(path: &Path) {
-    let _ = Command::new("explorer.exe").arg(path).spawn();
+fn open_in_shell(path: &Path, create_dir: bool) {
+    if create_dir {
+        let _ = fs::create_dir_all(path);
+    }
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean = crate::config::clean_windows_path_string(&abs);
+    let _ = Command::new("explorer.exe").arg(clean).spawn();
 }
 
 fn parse_bitrate_mbps(spec: &str) -> Option<f64> {

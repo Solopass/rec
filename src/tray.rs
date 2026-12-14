@@ -62,7 +62,8 @@ impl TrayHandle {
             DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IsWindow,
             LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
             SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
-            WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
+            WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+            WNDCLASSW,
         };
 
         const WM_TRAY: u32 = WM_APP + 1;
@@ -162,6 +163,10 @@ impl TrayHandle {
                         }
                         return 0;
                     }
+                    if msg == WM_CLOSE {
+                        PostQuitMessage(0);
+                        return 0;
+                    }
                     if msg == WM_DESTROY {
                         PostQuitMessage(0);
                         return 0;
@@ -230,6 +235,11 @@ impl TrayHandle {
             }
 
             Shell_NotifyIconW(NIM_DELETE, &nid);
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                0,
+            );
             if IsWindow(hwnd) != 0 {
                 DestroyWindow(hwnd);
             }
@@ -245,6 +255,10 @@ impl TrayHandle {
             hwnd,
             handle: Some(handle),
         })
+    }
+
+    pub fn hwnd(&self) -> Option<isize> {
+        Some(self.hwnd)
     }
 
     /// Show a Windows tray balloon/toast notification when `enabled` is true.
@@ -306,12 +320,20 @@ impl TrayHandle {
     }
 
     pub fn show_toast(&self, _enabled: bool, _title: &str, _body: &str) {}
+
+    pub fn hwnd(&self) -> Option<isize> {
+        None
+    }
 }
 
 /// Copy a file path onto the Windows clipboard as `CF_HDROP` so it can be pasted
 /// directly into Discord, Explorer, etc. with Ctrl+V.
 #[cfg(windows)]
-pub fn copy_file_to_clipboard(path: &std::path::Path) -> Result<(), String> {
+pub fn copy_file_to_clipboard(
+    path: &std::path::Path,
+    owner_hwnd: Option<isize>,
+) -> Result<(), String> {
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -322,17 +344,25 @@ pub fn copy_file_to_clipboard(path: &std::path::Path) -> Result<(), String> {
     const CF_HDROP: u32 = 15;
 
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy();
-    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let clean = crate::config::clean_windows_path_string(&abs);
     let mut wide: Vec<u16> = clean.encode_utf16().collect();
     wide.push(0);
     wide.push(0);
 
     let header_bytes = std::mem::size_of::<DROPFILES>();
     let total_bytes = header_bytes + wide.len() * 2;
+    let hwnd = owner_hwnd.unwrap_or(0) as windows_sys::Win32::Foundation::HWND;
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(hwnd) != 0 {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
             return Err("OpenClipboard failed".into());
         }
         if EmptyClipboard() == 0 {
@@ -376,6 +406,9 @@ pub fn copy_file_to_clipboard(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn copy_file_to_clipboard(_path: &std::path::Path) -> Result<(), String> {
+pub fn copy_file_to_clipboard(
+    _path: &std::path::Path,
+    _owner_hwnd: Option<isize>,
+) -> Result<(), String> {
     Err("Clipboard file copy is only supported on Windows".into())
 }

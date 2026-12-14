@@ -162,7 +162,12 @@ fn sanitize_app_slug(stem: &str) -> Option<String> {
             }
         })
         .collect();
-    if clean.is_empty() { None } else { Some(clean) }
+    let trimmed = clean.trim_matches(['_', '-']);
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -176,5 +181,15 @@ mod tests {
             title: "untitled".into(),
         };
         assert_eq!(w.exe_regex(), r"(?i)^Notepad\+\+\.exe$");
+    }
+
+    #[test]
+    fn sanitize_app_slug_rejects_non_ascii_only_names() {
+        assert_eq!(sanitize_app_slug("日本語"), None);
+        assert_eq!(sanitize_app_slug("---"), None);
+        assert_eq!(
+            sanitize_app_slug("  Baldur's Gate 3  "),
+            Some("baldur_s_gate_3".into())
+        );
     }
 }

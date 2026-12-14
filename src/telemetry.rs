@@ -172,13 +172,9 @@ impl GpuPdh {
                 return (0.0, 0.0, 0.0);
             }
             let g3d = sum_counter_array(self.c_3d).clamp(0.0, 100.0);
-            let mut vcn = 0.0;
+            let mut vcn: f64 = 0.0;
             for &c in &self.c_vcn {
-                let vals = read_counter_values(c);
-                if !vals.is_empty() {
-                    vcn = vals.into_iter().sum::<f64>().clamp(0.0, 100.0);
-                    break;
-                }
+                vcn = vcn.max(sum_counter_array(c).clamp(0.0, 100.0));
             }
             let vram_bytes = max_counter_array(self.c_vram);
             (g3d, vcn, vram_bytes / (1024.0 * 1024.0 * 1024.0))

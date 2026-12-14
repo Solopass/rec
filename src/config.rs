@@ -1,6 +1,18 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Strip Windows extended-length `\\?\` prefix while preserving UNC `\\server\share` paths.
+pub fn clean_windows_path_string(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -11,6 +23,8 @@ pub struct Config {
     pub output: OutputConfig,
     pub stream: StreamConfig,
     pub hotkeys: HotkeysConfig,
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -112,6 +126,7 @@ impl Default for Config {
             output: OutputConfig::default(),
             stream: StreamConfig::default(),
             hotkeys: HotkeysConfig::default(),
+            base_dir: None,
         }
     }
 }
@@ -221,12 +236,28 @@ impl Default for HotkeysConfig {
 impl Config {
     /// Load configuration from a TOML file, or return defaults if missing.
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
-            return Ok(Self::default());
+        let base_dir = resolve_base_dir(path);
+        let mut cfg = if !path.exists() {
+            Self::default()
+        } else {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?
+        };
+        cfg.base_dir = base_dir;
+        Ok(cfg)
+    }
+
+    /// Resolve a configured directory path (relative paths are anchored to the config file's directory).
+    pub fn resolve_dir(&self, raw: &str) -> PathBuf {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(base) = &self.base_dir {
+            base.join(p)
+        } else {
+            p.to_path_buf()
         }
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))
     }
 
     /// Save configuration to a TOML file.
@@ -281,4 +312,20 @@ impl Config {
             _ => {}
         }
     }
+}
+
+fn resolve_base_dir(config_path: &Path) -> Option<PathBuf> {
+    if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        return Some(
+            fs::canonicalize(parent)
+                .map(|p| PathBuf::from(clean_windows_path_string(&p)))
+                .unwrap_or_else(|_| parent.to_path_buf()),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            return Some(parent.to_path_buf());
+        }
+    }
+    None
 }

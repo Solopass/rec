@@ -61,10 +61,28 @@ impl SingleInstance {
 
 /// Register or remove `rec` in HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
 #[cfg(windows)]
-pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+pub fn set_run_at_startup(enabled: bool, config_path: &std::path::Path) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{
         HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
         RegSetValueExW,
+    };
+
+    let cmd_str = if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+        let exe_abs = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let exe_clean = crate::config::clean_windows_path_string(&exe_abs);
+
+        let cfg_abs = std::fs::canonicalize(config_path).unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(config_path))
+                .unwrap_or_else(|_| config_path.to_path_buf())
+        });
+        let cfg_clean = crate::config::clean_windows_path_string(&cfg_abs);
+        Some(format!(
+            "\"{exe_clean}\" --config \"{cfg_clean}\" gui --minimized"
+        ))
+    } else {
+        None
     };
 
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
@@ -85,9 +103,7 @@ pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
             return Err(format!("RegOpenKeyExW failed (win32 {status})"));
         }
 
-        let res = if enabled {
-            let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-            let cmd = format!("\"{}\" gui --minimized", exe.display());
+        let res = if let Some(cmd) = cmd_str {
             let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_len = (wide.len() * 2) as u32;
             let st = RegSetValueExW(
@@ -119,6 +135,6 @@ pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn set_run_at_startup(_enabled: bool) -> Result<(), String> {
+pub fn set_run_at_startup(_enabled: bool, _config_path: &std::path::Path) -> Result<(), String> {
     Err("Run at startup is only supported on Windows".into())
 }

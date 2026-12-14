@@ -1,5 +1,7 @@
+use crate::config::clean_windows_path_string;
 use crate::ffmpeg::ffmpeg_command;
 use chrono::Local;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -82,9 +84,7 @@ pub fn save_clip(
         .iter()
         .map(|p| {
             let abs = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            // Strip Windows \\?\ prefix if present so ffmpeg concat parses cleanly.
-            let s = abs.to_string_lossy();
-            let clean = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\'', "'\\''");
+            let clean = clean_windows_path_string(&abs).replace('\'', "'\\''");
             format!("file '{clean}'")
         })
         .collect::<Vec<_>>()
@@ -105,7 +105,7 @@ pub fn save_clip(
             "-i",
         ])
         .arg(&list_path)
-        .args(["-c", "copy"])
+        .args(["-map", "0", "-c", "copy"])
         .arg(&out_path)
         .status()
         .map_err(|e| format!("failed to run ffmpeg concat: {e}"))?;
@@ -138,7 +138,7 @@ pub fn save_clip_from_recording(
         suffix += 1;
     }
 
-    let status = ffmpeg_command()
+    let out = ffmpeg_command()
         .args([
             "-y",
             "-hide_banner",
@@ -149,18 +149,23 @@ pub fn save_clip_from_recording(
             "-i",
         ])
         .arg(active_mkv)
-        .args(["-c", "copy"])
+        .args(["-map", "0", "-c", "copy"])
         .arg(&out_path)
-        .status()
+        .output()
         .map_err(|e| format!("failed to run ffmpeg clip extract: {e}"))?;
 
-    if !status.success() {
-        return Err(format!("ffmpeg clip extract exited with {status}"));
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "ffmpeg clip extract exited with {}: {}",
+            out.status,
+            err.trim()
+        ));
     }
     Ok(out_path)
 }
 
-/// Prune oldest `.mkv` files across `record_dir` and `clip_dir` if total size exceeds `max_gb`.
+/// Prune oldest `.mkv` and `.mp4` files across `record_dir` and `clip_dir` if total size exceeds `max_gb`.
 pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> usize {
     if max_gb <= 0.0 {
         return 0;
@@ -172,9 +177,10 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
         dirs.push(clip_canon);
     }
 
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     for dir in dirs {
-        collect_mkv_for_cap(&dir, 0, &mut files);
+        collect_media_for_cap(&dir, 0, &mut seen, &mut files);
     }
 
     let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
@@ -182,12 +188,17 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
         return 0;
     }
 
+    let now = SystemTime::now();
     // Oldest first.
     files.sort_by_key(|(_, _, mtime)| *mtime);
     let mut removed = 0;
-    for (path, len, _) in files {
+    for (path, len, mtime) in files {
         if total <= cap_bytes {
             break;
+        }
+        // Skip files modified in the last 5 seconds so active recordings are never pruned.
+        if now.duration_since(mtime).unwrap_or_default() < Duration::from_secs(5) {
+            continue;
         }
         if fs::remove_file(&path).is_ok() {
             total = total.saturating_sub(len);
@@ -197,17 +208,27 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
     removed
 }
 
-fn collect_mkv_for_cap(dir: &Path, depth: u8, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
+fn collect_media_for_cap(
+    dir: &Path,
+    depth: u8,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut Vec<(PathBuf, u64, SystemTime)>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() && depth == 0 {
-            collect_mkv_for_cap(&path, 1, out);
+            collect_media_for_cap(&path, 1, seen, out);
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "mkv" && ext != "mp4" {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(canon) {
             continue;
         }
         if let Ok(meta) = entry.metadata() {

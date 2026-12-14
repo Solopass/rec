@@ -77,12 +77,6 @@ impl LoopbackPipe {
     pub fn start() -> Result<Self, String> {
         Err("WASAPI loopback is only supported on Windows".into())
     }
-
-    #[cfg(not(windows))]
-    #[allow(dead_code)]
-    pub fn peak_db(&self) -> f32 {
-        -60.0
-    }
 }
 
 impl Drop for LoopbackPipe {
@@ -155,6 +149,10 @@ fn stream_loopback_to_writer<W: Write>(
                 break;
             }
             last_write = Instant::now();
+        } else if last_write.elapsed() > Duration::from_secs(1) {
+            peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            last_write = Instant::now();
+            thread::sleep(Duration::from_millis(5));
         } else {
             let elapsed_ms = last_write.elapsed().as_millis().min(200) as usize;
             if elapsed_ms >= 10 {

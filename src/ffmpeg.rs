@@ -533,7 +533,7 @@ pub fn format_command_preview(cfg: &Config) -> String {
     let args = build_args(
         cfg,
         &RunMode::Record {
-            output_path: PathBuf::from(&cfg.output.record_dir).join("preview.mkv"),
+            output_path: cfg.resolve_dir(&cfg.output.record_dir).join("preview.mkv"),
         },
     );
     let quoted: Vec<String> = args
@@ -551,12 +551,28 @@ pub fn format_command_preview(cfg: &Config) -> String {
 
 /// Capture a single PNG screenshot using the configured capture source.
 pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, String> {
-    let dir = std::path::Path::new(&cfg.output.screenshot_dir);
-    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-    let out_path = out.unwrap_or_else(|| {
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        dir.join(format!("shot_{stamp}.png"))
-    });
+    let out_path = match out {
+        Some(p) => {
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            p
+        }
+        None => {
+            let dir = cfg.resolve_dir(&cfg.output.screenshot_dir);
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+            let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+            let mut candidate = dir.join(format!("shot_{stamp}.png"));
+            let mut suffix = 1u32;
+            while candidate.exists() {
+                candidate = dir.join(format!("shot_{stamp}_{suffix}.png"));
+                suffix += 1;
+            }
+            candidate
+        }
+    };
 
     // Always use gfxcapture for PNG screenshots because d3d11 frames support hwdownload.
     let mut shot_cap = cfg.capture.clone();
