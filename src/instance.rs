@@ -25,13 +25,15 @@ impl SingleInstance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
-                let wide_class: Vec<u16> = tray_class
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let hwnd = FindWindowW(wide_class.as_ptr(), std::ptr::null());
-                if !hwnd.is_null() {
-                    PostMessageW(hwnd, WM_SHOW_EXISTING, 0, 0);
+                if !tray_class.is_empty() {
+                    let wide_class: Vec<u16> = tray_class
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let hwnd = FindWindowW(wide_class.as_ptr(), std::ptr::null());
+                    if !hwnd.is_null() {
+                        PostMessageW(hwnd, WM_SHOW_EXISTING, 0, 0);
+                    }
                 }
                 return Ok(None);
             }

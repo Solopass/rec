@@ -627,6 +627,12 @@ impl RecState {
     fn tick_background(&mut self, ctx: &egui::Context) -> bool {
         let mut dirty = false;
 
+        if self.main_hwnd.load(Ordering::Relaxed) == 0 {
+            if let Some(h) = tray::find_window_by_title(WINDOW_TITLE) {
+                self.main_hwnd.store(h, Ordering::Relaxed);
+            }
+        }
+
         let mut pending_audio_err: Option<String> = None;
         if let Some(p) = self.proc.as_mut() {
             match p.try_wait() {
@@ -975,6 +981,13 @@ impl eframe::App for RecApp {
             Tab::Library => st.draw_library_tab(ui),
             Tab::Settings => st.draw_settings_tab(ui),
         });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.force_exit = true;
+            st.stop_active();
+        }
     }
 }
 
@@ -1337,8 +1350,13 @@ impl RecState {
                     Ok(c) => {
                         self.watch_exes_text = c.capture.watch_exes.join(", ");
                         self.cfg = c;
+                        if self.cfg.capture.watch_exes.is_empty() {
+                            self.auto_armed = false;
+                            self.auto_arm_suppressed = false;
+                        }
                         self.status_banner = "Reloaded config".into();
                         self.reload_hotkeys_if_changed();
+                        self.refresh_library();
                     }
                     Err(e) => self.status_banner = format!("Error: {e}"),
                 }

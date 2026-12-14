@@ -279,6 +279,11 @@ fn run_record(
         &cfg.hotkeys.bookmark,
     )
     .ok();
+    if let Some(hk) = &hotkeys {
+        for w in &hk.warnings {
+            eprintln!("hotkey warning: {w}");
+        }
+    }
     let mut telemetry = TelemetryMonitor::new();
     let deadline = duration.map(|s| Instant::now() + Duration::from_secs(s));
     let mut last_print = Instant::now();
@@ -440,6 +445,9 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         &cfg.hotkeys.screenshot,
         &cfg.hotkeys.bookmark,
     )?;
+    for w in &hotkeys.warnings {
+        eprintln!("hotkey warning: {w}");
+    }
     println!(
         "replay buffer active ({}s). Press {} to save clip, Ctrl+C to quit.",
         cfg.output.replay_buffer_seconds, cfg.hotkeys.save_clip
@@ -614,6 +622,9 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         &cfg.hotkeys.screenshot,
         &cfg.hotkeys.bookmark,
     )?;
+    for w in &hotkeys.warnings {
+        eprintln!("hotkey warning: {w}");
+    }
     println!(
         "watching for hotkey {} (Ctrl+C to quit)...",
         cfg.hotkeys.start_stop
@@ -630,6 +641,7 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                 }
                 eprintln!("recording {} ended ({status})", path.display());
                 active = None;
+                pending_clip_at = None;
             }
         }
 
@@ -637,6 +649,7 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
             match ev {
                 HotkeyEvent::StartStop => {
                     if let Some((mut proc, path)) = active.take() {
+                        pending_clip_at = None;
                         println!("stopping recording...");
                         let _ = proc.stop(Duration::from_secs(5));
                         println!("saved {}", path.display());
