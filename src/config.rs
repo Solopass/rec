@@ -289,6 +289,22 @@ impl Config {
     /// Apply a named encoder preset to `video`.
     pub fn apply_preset(&mut self, name: &str) {
         match name {
+            "rx9070xt" => {
+                self.video.codec = "av1_amf".into();
+                self.video.rate_control = "cqp".into();
+                self.video.qp_i = 85;
+                self.video.qp_p = 95;
+                self.video.qp_b = 105;
+                self.video.gop = 600;
+                self.video.b_frames = 3;
+                self.video.bf_pattern = 2;
+                self.video.aq_mode = "caq".into();
+                self.video.pa_paq_mode = "caq".into();
+                self.video.pa_taq_mode = 2;
+                self.video.high_motion_boost = true;
+                self.video.preencode = false;
+                self.video.preanalysis = false;
+            }
             "high_quality" => {
                 self.video.codec = "av1_amf".into();
                 self.video.rate_control = "cqp".into();

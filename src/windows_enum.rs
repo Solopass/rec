@@ -4,6 +4,25 @@ pub struct WindowEntry {
     pub title: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct MonitorEntry {
+    pub index: u32,
+    pub width: i32,
+    pub height: i32,
+    pub is_primary: bool,
+    pub name: String,
+}
+
+impl MonitorEntry {
+    pub fn label(&self) -> String {
+        let prim = if self.is_primary { " (Primary)" } else { "" };
+        format!(
+            "{}: {}x{}{prim} — {}",
+            self.index, self.width, self.height, self.name
+        )
+    }
+}
+
 impl WindowEntry {
     /// Regex matching this executable name exactly in `gfxcapture`.
     pub fn exe_regex(&self) -> String {
@@ -111,6 +130,59 @@ pub fn list_visible_windows() -> Vec<WindowEntry> {
 
 #[cfg(not(windows))]
 pub fn list_visible_windows() -> Vec<WindowEntry> {
+    Vec::new()
+}
+
+/// Enumerate connected display monitors on Windows in `vsrc_amf`/`gfxcapture` index order.
+#[cfg(windows)]
+pub fn list_monitors() -> Vec<MonitorEntry> {
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    unsafe extern "system" fn mon_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut info as *mut _ as *mut _) != 0 {
+                let list = &mut *(lparam as *mut Vec<MonitorEntry>);
+                let r = info.monitorInfo.rcMonitor;
+                let end = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let name = String::from_utf16_lossy(&info.szDevice[..end]);
+                list.push(MonitorEntry {
+                    index: list.len() as u32,
+                    width: r.right - r.left,
+                    height: r.bottom - r.top,
+                    is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                    name,
+                });
+            }
+            1
+        }
+    }
+
+    let mut out: Vec<MonitorEntry> = Vec::new();
+    unsafe {
+        let ptr = &mut out as *mut Vec<MonitorEntry> as LPARAM;
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(mon_proc), ptr);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn list_monitors() -> Vec<MonitorEntry> {
     Vec::new()
 }
 

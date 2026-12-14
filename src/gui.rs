@@ -4,7 +4,7 @@ use crate::hotkeys::{HotkeyEvent, HotkeyListener};
 use crate::replay;
 use crate::telemetry::{TelemetryMonitor, TelemetrySnapshot};
 use crate::tray::{self, CueKind, TrayEvent, TrayHandle};
-use crate::windows_enum::{self, WindowEntry};
+use crate::windows_enum::{self, MonitorEntry, WindowEntry};
 use chrono::{DateTime, Local};
 use eframe::egui;
 use std::collections::{HashSet, VecDeque};
@@ -98,6 +98,7 @@ struct RecState {
     status_banner: String,
     audio_devices: Vec<String>,
     open_windows: Vec<WindowEntry>,
+    monitors: Vec<MonitorEntry>,
     media_files: Vec<MediaFile>,
     job_rx: Option<(MediaJobKind, mpsc::Receiver<Result<PathBuf, String>>)>,
     duration_rx: Option<(PathBuf, mpsc::Receiver<Result<f64, String>>)>,
@@ -167,6 +168,7 @@ impl RecApp {
         });
 
         let open_windows = windows_enum::list_visible_windows();
+        let monitors = windows_enum::list_monitors();
         let now = Instant::now();
         let mut st = RecState {
             config_path,
@@ -199,6 +201,7 @@ impl RecApp {
             status_banner: String::new(),
             audio_devices: Vec::new(),
             open_windows,
+            monitors,
             media_files: Vec::new(),
             job_rx: None,
             duration_rx: None,
@@ -1392,8 +1395,39 @@ impl RecState {
                         });
                     ui.end_row();
 
-                    ui.label("Monitor index:");
-                    ui.add(egui::DragValue::new(&mut self.cfg.capture.monitor_index).range(0..=8));
+                    ui.label("Monitor:");
+                    ui.horizontal(|ui| {
+                        let current_label = self
+                            .monitors
+                            .iter()
+                            .find(|m| m.index == self.cfg.capture.monitor_index)
+                            .map(|m| m.label())
+                            .unwrap_or_else(|| {
+                                format!("Monitor {}", self.cfg.capture.monitor_index)
+                            });
+                        egui::ComboBox::from_id_salt("mon_picker")
+                            .selected_text(current_label)
+                            .show_ui(ui, |ui| {
+                                for m in &self.monitors {
+                                    if ui
+                                        .selectable_label(
+                                            self.cfg.capture.monitor_index == m.index,
+                                            m.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.cfg.capture.monitor_index = m.index;
+                                        self.cfg.capture.mode = "desktop".into();
+                                    }
+                                }
+                            });
+                        ui.add(
+                            egui::DragValue::new(&mut self.cfg.capture.monitor_index).range(0..=8),
+                        );
+                        if ui.button("Refresh").clicked() {
+                            self.monitors = windows_enum::list_monitors();
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Framerate:");
@@ -1468,6 +1502,9 @@ impl RecState {
             ui.collapsing("Video Encoder (AMF)", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Presets:");
+                    if ui.button("RX 9070 XT Optimal").clicked() {
+                        self.cfg.apply_preset("rx9070xt");
+                    }
                     if ui.button("High Quality AV1").clicked() {
                         self.cfg.apply_preset("high_quality");
                     }
