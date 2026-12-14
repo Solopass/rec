@@ -1,0 +1,57 @@
+# rec configuration — AMD RX 9070 XT (RDNA 4 / AMF)
+
+[capture]
+mode = "desktop"           # "desktop" | "window"
+monitor_index = 0          # 0-based monitor index for desktop mode
+capture_mode = "keep_framerate" # "keep_framerate" | "wait_for_present" | "get_current"
+window_exe = ""            # regex for window mode, e.g. "^game\\.exe$"
+window_title = ""          # optional regex for window title
+capture_cursor = true
+framerate = 60
+
+[video]
+codec = "av1_amf"          # "av1_amf" | "hevc_amf" | "h264_amf"
+rate_control = "cqp"       # "cqp" | "vbr_peak" | "cbr"
+# Note: av1_amf uses 0-255 QP scale (90-110 is ~high quality; 18 is near-lossless).
+# hevc_amf / h264_amf use 0-51 QP scale.
+qp_i = 90
+qp_p = 100
+qp_b = 110
+bitrate = "6M"             # used when rate_control = "vbr_peak" or "cbr"
+max_bitrate = "10M"
+bufsize = "10M"
+gop = 600                  # keyframe interval (frames)
+b_frames = 3               # max_b_frames (0-3)
+bf_pattern = 2             # B-picture pattern (0-3)
+aq_mode = "caq"            # "none" | "caq"
+pa_paq_mode = "caq"        # "none" | "caq"
+pa_taq_mode = 2            # 0 (none) | 1 | 2 (gaming)
+high_motion_boost = true
+preencode = false          # only supported in VBR/CBR modes (disabled automatically in CQP)
+preanalysis = false        # experimental with vsrc_amf bgr0 surfaces
+
+[audio]
+enabled = false            # set true once you configure a dshow audio device
+device = ""                # e.g. "Microphone (2- USB PnP Sound Device)" (run `rec devices` to list)
+bitrate = "192k"
+
+[output]
+record_dir = "recordings"
+replay_dir = "replay_buffer"
+clip_dir = "clips"
+replay_buffer_seconds = 30
+replay_segment_seconds = 5
+
+[stream]
+codec = "h264_amf"         # standard RTMP uses h264_amf; use av1_amf for Enhanced RTMP
+rtmp_url = "rtmp://a.twitch.tv/app/"
+key = ""
+gop = 120
+bitrate = "6M"
+max_bitrate = "10M"
+bufsize = "10M"
+audio_bitrate = "128k"
+
+[hotkeys]
+start_stop = "Ctrl+Shift+R"
+save_clip = "Ctrl+Shift+C"

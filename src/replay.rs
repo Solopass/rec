@@ -1,0 +1,120 @@
+use chrono::Local;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+/// Calculate how many rolling segments to keep so `buffer_seconds` of closed
+/// segments are always available alongside the actively-written segment.
+pub fn compute_wrap_count(buffer_seconds: u32, segment_seconds: u32) -> u32 {
+    let seg_len = segment_seconds.max(1);
+    let needed = buffer_seconds.div_ceil(seg_len);
+    needed.max(2) + 2
+}
+
+/// Stitch the most recent closed replay segments into a timestamped clip in `clip_dir`.
+pub fn save_clip(
+    replay_dir: &Path,
+    clip_dir: &Path,
+    buffer_seconds: u32,
+    segment_seconds: u32,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(clip_dir)
+        .map_err(|e| format!("failed to create {}: {e}", clip_dir.display()))?;
+
+    let mut segments = collect_segments(replay_dir)?;
+    if segments.is_empty() {
+        return Err("no replay segments found yet".into());
+    }
+
+    // Drop the newest segment if it is still being written right now.
+    let now = SystemTime::now();
+    if segments.len() > 1 {
+        if let Some((_, modified)) = segments.last() {
+            if now.duration_since(*modified).unwrap_or_default() < Duration::from_millis(600) {
+                segments.pop();
+            }
+        }
+    }
+
+    let seg_len = segment_seconds.max(1);
+    let max_segments = buffer_seconds.div_ceil(seg_len).max(1) as usize;
+    let start = segments.len().saturating_sub(max_segments);
+    let chosen: Vec<PathBuf> = segments[start..].iter().map(|(p, _)| p.clone()).collect();
+
+    let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
+    let out_path = clip_dir.join(format!("clip_{stamp}.mkv"));
+
+    if chosen.len() == 1 {
+        fs::copy(&chosen[0], &out_path)
+            .map_err(|e| format!("failed to copy segment to {}: {e}", out_path.display()))?;
+        return Ok(out_path);
+    }
+
+    let list_path = replay_dir.join("concat_list.txt");
+    let list_body = chosen
+        .iter()
+        .map(|p| {
+            let abs = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            // Strip Windows \\?\ prefix if present so ffmpeg concat parses cleanly.
+            let s = abs.to_string_lossy();
+            let clean = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\'', "'\\''");
+            format!("file '{clean}'")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    fs::write(&list_path, list_body)
+        .map_err(|e| format!("failed to write concat list: {e}"))?;
+
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
+        .arg(&list_path)
+        .args(["-c", "copy"])
+        .arg(&out_path)
+        .status()
+        .map_err(|e| format!("failed to run ffmpeg concat: {e}"))?;
+
+    let _ = fs::remove_file(&list_path);
+
+    if !status.success() {
+        return Err(format!("ffmpeg concat exited with {status}"));
+    }
+
+    Ok(out_path)
+}
+
+fn collect_segments(replay_dir: &Path) -> Result<Vec<(PathBuf, SystemTime)>, String> {
+    let entries = fs::read_dir(replay_dir)
+        .map_err(|e| format!("failed to read {}: {e}", replay_dir.display()))?;
+
+    let mut segments = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("seg") && name.ends_with(".mkv") {
+            let meta = entry.metadata().ok();
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if meta.map(|m| m.len() > 0).unwrap_or(false) {
+                segments.push((path, modified));
+            }
+        }
+    }
+
+    segments.sort_by_key(|(_, modified)| *modified);
+    Ok(segments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_count_covers_buffer_plus_headroom() {
+        assert_eq!(compute_wrap_count(30, 5), 8);
+        assert_eq!(compute_wrap_count(30, 30), 4);
+    }
+}

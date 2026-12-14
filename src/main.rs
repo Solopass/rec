@@ -1,0 +1,287 @@
+mod config;
+mod ffmpeg;
+mod hotkeys;
+mod replay;
+
+use chrono::Local;
+use clap::{Parser, Subcommand};
+use config::Config;
+use ffmpeg::{FfmpegProcess, RunMode};
+use hotkeys::{HotkeyEvent, HotkeyListener};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "rec", version, about = "GPU-resident screen recorder wrapper for AMD AMF")]
+struct Cli {
+    /// Path to TOML configuration file
+    #[arg(short, long, default_value = "rec.toml")]
+    config: PathBuf,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start recording immediately (press Ctrl+C or start_stop hotkey to stop)
+    Record {
+        /// Optional output path override
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Optional duration limit in seconds
+        #[arg(short, long)]
+        duration: Option<u64>,
+    },
+    /// Run rolling instant replay buffer; press save_clip hotkey to save a clip
+    Replay,
+    /// Stream to RTMP endpoint configured in rec.toml
+    Stream,
+    /// Idle listener: toggle recording with start_stop hotkey
+    Watch,
+    /// List available DirectShow audio/video devices
+    Devices,
+    /// Write default rec.toml if it does not exist
+    Init,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let cli = Cli::parse();
+
+    if matches!(cli.command, Commands::Devices) {
+        return ffmpeg::print_dshow_devices().map_err(|e| format!("failed to list devices: {e}"));
+    }
+
+    if matches!(cli.command, Commands::Init) {
+        if cli.config.exists() {
+            return Err(format!("{} already exists", cli.config.display()));
+        }
+        let body = toml::to_string_pretty(&Config::default())
+            .map_err(|e| format!("failed to serialize default config: {e}"))?;
+        fs::write(&cli.config, body)
+            .map_err(|e| format!("failed to write {}: {e}", cli.config.display()))?;
+        println!("wrote {}", cli.config.display());
+        return Ok(());
+    }
+
+    let cfg = Config::load(&cli.config)?;
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&stop_flag);
+        ctrlc::set_handler(move || {
+            flag.store(true, Ordering::SeqCst);
+        })
+        .map_err(|e| format!("failed to install Ctrl+C handler: {e}"))?;
+    }
+
+    match cli.command {
+        Commands::Record { out, duration } => run_record(&cfg, out, duration, &stop_flag),
+        Commands::Replay => run_replay(&cfg, &stop_flag),
+        Commands::Stream => run_stream(&cfg, &stop_flag),
+        Commands::Watch => run_watch(&cfg, &stop_flag),
+        Commands::Devices | Commands::Init => unreachable!(),
+    }
+}
+
+fn make_recording_path(cfg: &Config) -> Result<PathBuf, String> {
+    let dir = Path::new(&cfg.output.record_dir);
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
+    Ok(dir.join(format!("{stamp}.mkv")))
+}
+
+fn run_record(
+    cfg: &Config,
+    out: Option<PathBuf>,
+    duration: Option<u64>,
+    stop_flag: &AtomicBool,
+) -> Result<(), String> {
+    let output_path = match out {
+        Some(p) => {
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            p
+        }
+        None => make_recording_path(cfg)?,
+    };
+
+    println!("recording -> {}", output_path.display());
+    let mut proc = FfmpegProcess::spawn(
+        cfg,
+        RunMode::Record {
+            output_path: output_path.clone(),
+        },
+    )
+    .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+
+    let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip).ok();
+    let deadline = duration.map(|s| std::time::Instant::now() + Duration::from_secs(s));
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        if let Some(limit) = deadline {
+            if std::time::Instant::now() >= limit {
+                break;
+            }
+        }
+        if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+            if !status.success() {
+                return Err(format!("ffmpeg exited unexpectedly ({status})"));
+            }
+            return Ok(());
+        }
+        if let Some(hk) = &hotkeys {
+            if let Ok(HotkeyEvent::StartStop) = hk.rx.try_recv() {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    println!("stopping recording...");
+    proc.stop(Duration::from_secs(5))
+        .map_err(|e| format!("failed to stop ffmpeg: {e}"))?;
+    println!("saved {}", output_path.display());
+    Ok(())
+}
+
+fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
+    let replay_dir = PathBuf::from(&cfg.output.replay_dir);
+    let clip_dir = PathBuf::from(&cfg.output.clip_dir);
+    fs::create_dir_all(&replay_dir)
+        .map_err(|e| format!("failed to create {}: {e}", replay_dir.display()))?;
+
+    let wrap_count = replay::compute_wrap_count(
+        cfg.output.replay_buffer_seconds,
+        cfg.output.replay_segment_seconds,
+    );
+    let mode = RunMode::Replay {
+        segment_pattern: replay_dir.join("seg%03d.mkv"),
+        segment_seconds: cfg.output.replay_segment_seconds,
+        wrap_count,
+    };
+
+    let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip)?;
+    println!(
+        "replay buffer active ({}s). Press {} to save clip, Ctrl+C to quit.",
+        cfg.output.replay_buffer_seconds, cfg.hotkeys.save_clip
+    );
+
+    let mut proc = FfmpegProcess::spawn(cfg, mode.clone())
+        .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+            eprintln!("ffmpeg exited ({status}), restarting replay buffer...");
+            thread::sleep(Duration::from_secs(1));
+            proc = FfmpegProcess::spawn(cfg, mode.clone())
+                .map_err(|e| format!("failed to restart ffmpeg: {e}"))?;
+        }
+
+        while let Ok(ev) = hotkeys.rx.try_recv() {
+            match ev {
+                HotkeyEvent::SaveClip => {
+                    match replay::save_clip(
+                        &replay_dir,
+                        &clip_dir,
+                        cfg.output.replay_buffer_seconds,
+                        cfg.output.replay_segment_seconds,
+                    ) {
+                        Ok(path) => println!("saved clip -> {}", path.display()),
+                        Err(e) => eprintln!("clip save failed: {e}"),
+                    }
+                }
+                HotkeyEvent::StartStop => {
+                    println!("stopping replay buffer...");
+                    let _ = proc.stop(Duration::from_secs(5));
+                    return Ok(());
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let _ = proc.stop(Duration::from_secs(5));
+    Ok(())
+}
+
+fn run_stream(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
+    if cfg.stream.key.trim().is_empty() {
+        return Err("stream.key in rec.toml is empty".into());
+    }
+    let target = format!("{}{}", cfg.stream.rtmp_url, cfg.stream.key.trim());
+    println!("streaming to {}", cfg.stream.rtmp_url);
+
+    let mut proc = FfmpegProcess::spawn(cfg, RunMode::Stream { rtmp_target: target })
+        .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+            return Err(format!("stream ended ({status})"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    println!("stopping stream...");
+    proc.stop(Duration::from_secs(5))
+        .map_err(|e| format!("failed to stop ffmpeg: {e}"))?;
+    Ok(())
+}
+
+fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
+    let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip)?;
+    println!(
+        "watching for hotkey {} (Ctrl+C to quit)...",
+        cfg.hotkeys.start_stop
+    );
+
+    let mut active: Option<(FfmpegProcess, PathBuf)> = None;
+
+    while !stop_flag.load(Ordering::SeqCst) {
+        if let Some((proc, path)) = active.as_mut() {
+            if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
+                eprintln!("recording {} ended ({status})", path.display());
+                active = None;
+            }
+        }
+
+        while let Ok(HotkeyEvent::StartStop) = hotkeys.rx.try_recv() {
+            if let Some((mut proc, path)) = active.take() {
+                println!("stopping recording...");
+                let _ = proc.stop(Duration::from_secs(5));
+                println!("saved {}", path.display());
+            } else {
+                let path = make_recording_path(cfg)?;
+                println!("recording -> {}", path.display());
+                let proc = FfmpegProcess::spawn(
+                    cfg,
+                    RunMode::Record {
+                        output_path: path.clone(),
+                    },
+                )
+                .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+                active = Some((proc, path));
+            }
+        }
+
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    if let Some((mut proc, path)) = active {
+        let _ = proc.stop(Duration::from_secs(5));
+        println!("saved {}", path.display());
+    }
+    Ok(())
+}

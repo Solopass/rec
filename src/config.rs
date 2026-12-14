@@ -1,0 +1,195 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Config {
+    pub capture: CaptureConfig,
+    pub video: VideoConfig,
+    pub audio: AudioConfig,
+    pub output: OutputConfig,
+    pub stream: StreamConfig,
+    pub hotkeys: HotkeysConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CaptureConfig {
+    pub mode: String,
+    pub monitor_index: u32,
+    pub capture_mode: String,
+    pub window_exe: String,
+    pub window_title: String,
+    pub capture_cursor: bool,
+    pub framerate: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    pub codec: String,
+    pub rate_control: String,
+    pub qp_i: u32,
+    pub qp_p: u32,
+    pub qp_b: u32,
+    pub bitrate: String,
+    pub max_bitrate: String,
+    pub bufsize: String,
+    pub gop: u32,
+    pub b_frames: u32,
+    pub bf_pattern: u32,
+    pub aq_mode: String,
+    pub pa_paq_mode: String,
+    pub pa_taq_mode: u32,
+    pub high_motion_boost: bool,
+    pub preencode: bool,
+    pub preanalysis: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub enabled: bool,
+    pub device: String,
+    pub bitrate: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct OutputConfig {
+    pub record_dir: String,
+    pub replay_dir: String,
+    pub clip_dir: String,
+    pub replay_buffer_seconds: u32,
+    pub replay_segment_seconds: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct StreamConfig {
+    pub codec: String,
+    pub rtmp_url: String,
+    pub key: String,
+    pub gop: u32,
+    pub bitrate: String,
+    pub max_bitrate: String,
+    pub bufsize: String,
+    pub audio_bitrate: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub start_stop: String,
+    pub save_clip: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            capture: CaptureConfig::default(),
+            video: VideoConfig::default(),
+            audio: AudioConfig::default(),
+            output: OutputConfig::default(),
+            stream: StreamConfig::default(),
+            hotkeys: HotkeysConfig::default(),
+        }
+    }
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            mode: "desktop".into(),
+            monitor_index: 0,
+            capture_mode: "keep_framerate".into(),
+            window_exe: String::new(),
+            window_title: String::new(),
+            capture_cursor: true,
+            framerate: 60,
+        }
+    }
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            codec: "av1_amf".into(),
+            rate_control: "cqp".into(),
+            qp_i: 90,
+            qp_p: 100,
+            qp_b: 110,
+            bitrate: "6M".into(),
+            max_bitrate: "10M".into(),
+            bufsize: "10M".into(),
+            gop: 600,
+            b_frames: 3,
+            bf_pattern: 2,
+            aq_mode: "caq".into(),
+            pa_paq_mode: "caq".into(),
+            pa_taq_mode: 2,
+            high_motion_boost: true,
+            preencode: false,
+            preanalysis: false,
+        }
+    }
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            device: String::new(),
+            bitrate: "192k".into(),
+        }
+    }
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            record_dir: "recordings".into(),
+            replay_dir: "replay_buffer".into(),
+            clip_dir: "clips".into(),
+            replay_buffer_seconds: 30,
+            replay_segment_seconds: 5,
+        }
+    }
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        Self {
+            codec: "h264_amf".into(),
+            rtmp_url: "rtmp://a.twitch.tv/app/".into(),
+            key: String::new(),
+            gop: 120,
+            bitrate: "6M".into(),
+            max_bitrate: "10M".into(),
+            bufsize: "10M".into(),
+            audio_bitrate: "128k".into(),
+        }
+    }
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            start_stop: "Ctrl+Shift+R".into(),
+            save_clip: "Ctrl+Shift+C".into(),
+        }
+    }
+}
+
+impl Config {
+    /// Load configuration from a TOML file, or return defaults if missing.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+    }
+}

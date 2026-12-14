@@ -1,0 +1,7 @@
+/target/
+recordings/
+replay_buffer/
+clips/
+*.mkv
+*.mp4
+*.log
