@@ -36,7 +36,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Commands {
     /// Launch the desktop GUI (also the default when run with no arguments)
-    Gui,
+    Gui {
+        /// Start hidden in the system tray
+        #[arg(long)]
+        minimized: bool,
+    },
     /// Start recording immediately (press Ctrl+C or start_stop hotkey to stop)
     Record {
         /// Optional output path override
@@ -71,7 +75,8 @@ fn run() -> Result<(), String> {
     let cli = Cli::parse();
 
     let command = match cli.command {
-        Some(Commands::Gui) | None => return gui::run_gui(cli.config),
+        Some(Commands::Gui { minimized }) => return gui::run_gui(cli.config, minimized),
+        None => return gui::run_gui(cli.config, false),
         Some(cmd) => cmd,
     };
 
@@ -116,7 +121,7 @@ fn run() -> Result<(), String> {
         }
         Commands::Stream => run_stream(&cfg, &stop_flag),
         Commands::Watch => run_watch(&cfg, &stop_flag),
-        Commands::Gui | Commands::Devices | Commands::Init => unreachable!(),
+        Commands::Gui { .. } | Commands::Devices | Commands::Init => unreachable!(),
     }
 }
 

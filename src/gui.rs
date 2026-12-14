@@ -37,12 +37,14 @@ struct MediaFile {
     modified: SystemTime,
 }
 
-pub fn run_gui(config_path: PathBuf) -> Result<(), String> {
+pub fn run_gui(config_path: PathBuf, force_minimized: bool) -> Result<(), String> {
     let cfg = Config::load(&config_path)?;
+    let minimized = force_minimized || cfg.output.start_minimized;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([720.0, 620.0])
-            .with_min_inner_size([580.0, 480.0]),
+            .with_min_inner_size([580.0, 480.0])
+            .with_visible(!minimized),
         ..Default::default()
     };
 
@@ -148,6 +150,9 @@ impl RecApp {
         ) {
             Ok(p) => {
                 tray::play_cue(self.cfg.output.audio_cues, CueKind::Start);
+                if let Some(t) = &self.tray {
+                    t.show_toast(self.cfg.output.visual_toast, "rec", "Recording started");
+                }
                 self.log(format!("Recording -> {}", out.display()));
                 self.active_output = Some(out);
                 self.proc = Some(p);
@@ -215,10 +220,21 @@ impl RecApp {
         if let Some(mut p) = self.proc.take() {
             let _ = p.stop(Duration::from_secs(5));
             tray::play_cue(self.cfg.output.audio_cues, CueKind::Stop);
+            if let Some(t) = &self.tray {
+                t.show_toast(self.cfg.output.visual_toast, "rec", "Stopped");
+            }
             if let Some(out) = self.active_output.take() {
                 self.log(format!("Saved {}", out.display()));
             } else {
                 self.log("Stopped");
+            }
+            let pruned = replay::enforce_storage_cap(
+                Path::new(&self.cfg.output.record_dir),
+                Path::new(&self.cfg.output.clip_dir),
+                self.cfg.output.max_storage_gb,
+            );
+            if pruned > 0 {
+                self.log(format!("Pruned {pruned} old file(s) for storage cap"));
             }
             self.refresh_library();
         }
@@ -237,7 +253,22 @@ impl RecApp {
         ) {
             Ok(path) => {
                 tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
+                if let Some(t) = &self.tray {
+                    t.show_toast(
+                        self.cfg.output.visual_toast,
+                        "rec",
+                        &format!("Clip saved: {}", path.file_name().and_then(|n| n.to_str()).unwrap_or("")),
+                    );
+                }
                 self.log(format!("Saved clip -> {}", path.display()));
+                let pruned = replay::enforce_storage_cap(
+                    Path::new(&self.cfg.output.record_dir),
+                    &clip_dir,
+                    self.cfg.output.max_storage_gb,
+                );
+                if pruned > 0 {
+                    self.log(format!("Pruned {pruned} old file(s) for storage cap"));
+                }
                 self.refresh_library();
             }
             Err(e) => self.log(format!("Clip save failed: {e}")),
@@ -606,6 +637,22 @@ impl RecApp {
             });
 
             ui.collapsing("Video Encoder (AMF)", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Presets:");
+                    if ui.button("High Quality AV1").clicked() {
+                        self.cfg.apply_preset("high_quality");
+                    }
+                    if ui.button("Balanced AV1").clicked() {
+                        self.cfg.apply_preset("balanced");
+                    }
+                    if ui.button("Compact VBR").clicked() {
+                        self.cfg.apply_preset("compact");
+                    }
+                    if ui.button("Stream H.264").clicked() {
+                        self.cfg.apply_preset("stream");
+                    }
+                });
+                ui.separator();
                 egui::Grid::new("vid_grid").num_columns(2).show(ui, |ui| {
                     ui.label("Codec:");
                     egui::ComboBox::from_id_salt("vid_codec")
@@ -693,6 +740,14 @@ impl RecApp {
                     ui.label("Audio bitrate:");
                     ui.text_edit_singleline(&mut self.cfg.audio.bitrate);
                     ui.end_row();
+
+                    ui.label("Mic noise suppression:");
+                    ui.checkbox(&mut self.cfg.audio.mic_denoise, "");
+                    ui.end_row();
+
+                    ui.label("Mic gain (dB):");
+                    ui.add(egui::Slider::new(&mut self.cfg.audio.mic_gain_db, -20.0..=20.0));
+                    ui.end_row();
                 });
             });
 
@@ -720,6 +775,18 @@ impl RecApp {
 
                     ui.label("Audio cues (beep):");
                     ui.checkbox(&mut self.cfg.output.audio_cues, "");
+                    ui.end_row();
+
+                    ui.label("Visual toast notifications:");
+                    ui.checkbox(&mut self.cfg.output.visual_toast, "");
+                    ui.end_row();
+
+                    ui.label("Start minimized to tray:");
+                    ui.checkbox(&mut self.cfg.output.start_minimized, "");
+                    ui.end_row();
+
+                    ui.label("Max storage cap (GB, 0=off):");
+                    ui.add(egui::DragValue::new(&mut self.cfg.output.max_storage_gb).speed(1.0).range(0.0..=2000.0));
                     ui.end_row();
                 });
             });

@@ -238,21 +238,40 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
         args.push(format!("audio={}", cfg.audio.device.trim()));
     }
 
-    args.push("-filter_complex".into());
-    if has_loopback && has_mic && !separate {
-        args.push(format!(
-            "{filter}[v];[0:a][1:a]amix=inputs=2:duration=longest[a]"
-        ));
-    } else {
-        args.push(format!("{filter}[v]"));
+    let mut filter_parts = vec![format!("{filter}[v]")];
+    let mut mic_filters = Vec::new();
+    if cfg.audio.mic_denoise {
+        mic_filters.push("afftdn=nf=-25".to_string());
     }
+    if cfg.audio.mic_gain_db.abs() > 0.05 {
+        mic_filters.push(format!("volume={:.1}dB", cfg.audio.mic_gain_db));
+    }
+
+    let mic_input = if has_loopback { "1:a" } else { "0:a" };
+    let mic_label = if has_mic && !mic_filters.is_empty() {
+        filter_parts.push(format!("[{mic_input}]{}[mic]", mic_filters.join(",")));
+        "[mic]"
+    } else if has_loopback {
+        "[1:a]"
+    } else {
+        "[0:a]"
+    };
+
+    if has_loopback && has_mic && !separate {
+        filter_parts.push(format!("[0:a]{mic_label}amix=inputs=2:duration=longest[a]"));
+    }
+
+    args.push("-filter_complex".into());
+    args.push(filter_parts.join(";"));
 
     args.push("-map".into());
     args.push("[v]".into());
     if separate {
-        args.extend(["-map".into(), "0:a".into(), "-map".into(), "1:a".into()]);
+        args.extend(["-map".into(), "0:a".into(), "-map".into(), mic_label.into()]);
     } else if has_loopback && has_mic {
         args.extend(["-map".into(), "[a]".into()]);
+    } else if has_mic && !mic_filters.is_empty() {
+        args.extend(["-map".into(), "[mic]".into()]);
     } else if has_audio {
         args.extend(["-map".into(), "0:a".into()]);
     }
@@ -501,5 +520,26 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("-c:v h264_amf -rc vbr_peak -b:v 6M"));
         assert!(joined.contains("-f flv rtmp://a.twitch.tv/app/secret"));
+    }
+
+    #[test]
+    fn separate_tracks_and_mic_filters_map_two_audio_streams() {
+        let mut cfg = Config::default();
+        cfg.audio.enabled = true;
+        cfg.audio.desktop_loopback = true;
+        cfg.audio.separate_tracks = true;
+        cfg.audio.device = "USB Mic".into();
+        cfg.audio.mic_denoise = true;
+        cfg.audio.mic_gain_db = 3.0;
+        let args = build_args_with_pipe(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("recordings/dual.mkv"),
+            },
+            Some("tcp://127.0.0.1:9999"),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("[1:a]afftdn=nf=-25,volume=3.0dB[mic]"));
+        assert!(joined.contains("-map [v] -map 0:a -map [mic]"));
     }
 }

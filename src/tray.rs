@@ -214,6 +214,33 @@ impl TrayHandle {
             handle: Some(handle),
         })
     }
+
+    /// Show a Windows tray balloon/toast notification when `enabled` is true.
+    pub fn show_toast(&self, enabled: bool, title: &str, body: &str) {
+        if !enabled {
+            return;
+        }
+        use windows_sys::Win32::UI::Shell::{
+            NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+        };
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd as _;
+            nid.uID = 1;
+            nid.uFlags = NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO;
+
+            let t_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let b_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+            let t_len = t_wide.len().min(nid.szInfoTitle.len());
+            let b_len = b_wide.len().min(nid.szInfo.len());
+            nid.szInfoTitle[..t_len].copy_from_slice(&t_wide[..t_len]);
+            nid.szInfo[..b_len].copy_from_slice(&b_wide[..b_len]);
+
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -235,4 +262,6 @@ impl TrayHandle {
         let (_tx, rx) = mpsc::channel();
         Ok(Self { rx, handle: None })
     }
+
+    pub fn show_toast(&self, _enabled: bool, _title: &str, _body: &str) {}
 }

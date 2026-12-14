@@ -56,6 +56,8 @@ pub struct AudioConfig {
     pub separate_tracks: bool,
     pub device: String,
     pub bitrate: String,
+    pub mic_denoise: bool,
+    pub mic_gain_db: f32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -67,6 +69,9 @@ pub struct OutputConfig {
     pub replay_buffer_seconds: u32,
     pub replay_segment_seconds: u32,
     pub audio_cues: bool,
+    pub visual_toast: bool,
+    pub start_minimized: bool,
+    pub max_storage_gb: f64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -149,6 +154,8 @@ impl Default for AudioConfig {
             separate_tracks: true,
             device: String::new(),
             bitrate: "192k".into(),
+            mic_denoise: false,
+            mic_gain_db: 0.0,
         }
     }
 }
@@ -162,6 +169,9 @@ impl Default for OutputConfig {
             replay_buffer_seconds: 30,
             replay_segment_seconds: 5,
             audio_cues: true,
+            visual_toast: false,
+            start_minimized: false,
+            max_storage_gb: 0.0,
         }
     }
 }
@@ -206,5 +216,47 @@ impl Config {
         let body = toml::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
         fs::write(path, body).map_err(|e| format!("failed to write {}: {e}", path.display()))
+    }
+
+    /// Apply a named encoder preset to `video`.
+    pub fn apply_preset(&mut self, name: &str) {
+        match name {
+            "high_quality" => {
+                self.video.codec = "av1_amf".into();
+                self.video.rate_control = "cqp".into();
+                self.video.qp_i = 75;
+                self.video.qp_p = 85;
+                self.video.qp_b = 95;
+                self.video.gop = 600;
+                self.video.high_motion_boost = true;
+            }
+            "balanced" => {
+                self.video.codec = "av1_amf".into();
+                self.video.rate_control = "cqp".into();
+                self.video.qp_i = 90;
+                self.video.qp_p = 100;
+                self.video.qp_b = 110;
+                self.video.gop = 600;
+                self.video.high_motion_boost = true;
+            }
+            "compact" => {
+                self.video.codec = "av1_amf".into();
+                self.video.rate_control = "vbr_peak".into();
+                self.video.bitrate = "12M".into();
+                self.video.max_bitrate = "20M".into();
+                self.video.bufsize = "20M".into();
+                self.video.gop = 600;
+                self.video.high_motion_boost = true;
+            }
+            "stream" => {
+                self.video.codec = "h264_amf".into();
+                self.video.rate_control = "vbr_peak".into();
+                self.video.bitrate = "6M".into();
+                self.video.max_bitrate = "8M".into();
+                self.video.bufsize = "8M".into();
+                self.video.gop = 120;
+            }
+            _ => {}
+        }
     }
 }

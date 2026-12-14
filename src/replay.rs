@@ -84,6 +84,50 @@ pub fn save_clip(
     Ok(out_path)
 }
 
+/// Prune oldest `.mkv` files across `record_dir` and `clip_dir` if total size exceeds `max_gb`.
+pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> usize {
+    if max_gb <= 0.0 {
+        return 0;
+    }
+    let cap_bytes = (max_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+
+    for dir in [record_dir, clip_dir] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                files.push((path, meta.len(), mtime));
+            }
+        }
+    }
+
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= cap_bytes {
+        return 0;
+    }
+
+    // Oldest first.
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut removed = 0;
+    for (path, len, _) in files {
+        if total <= cap_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn collect_segments(replay_dir: &Path) -> Result<Vec<(PathBuf, SystemTime)>, String> {
     let entries = fs::read_dir(replay_dir)
         .map_err(|e| format!("failed to read {}: {e}", replay_dir.display()))?;
