@@ -213,6 +213,10 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
     let has_loopback = cfg.audio.enabled && loopback_pipe.is_some();
     let has_mic = cfg.audio.enabled && !cfg.audio.device.trim().is_empty();
     let has_audio = has_loopback || has_mic;
+    let separate = has_loopback
+        && has_mic
+        && cfg.audio.separate_tracks
+        && !matches!(mode, RunMode::Stream { .. });
 
     if let Some(pipe_path) = loopback_pipe.filter(|_| has_loopback) {
         args.extend([
@@ -235,7 +239,7 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
     }
 
     args.push("-filter_complex".into());
-    if has_loopback && has_mic {
+    if has_loopback && has_mic && !separate {
         args.push(format!(
             "{filter}[v];[0:a][1:a]amix=inputs=2:duration=longest[a]"
         ));
@@ -245,12 +249,12 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
 
     args.push("-map".into());
     args.push("[v]".into());
-    if has_loopback && has_mic {
-        args.push("-map".into());
-        args.push("[a]".into());
+    if separate {
+        args.extend(["-map".into(), "0:a".into(), "-map".into(), "1:a".into()]);
+    } else if has_loopback && has_mic {
+        args.extend(["-map".into(), "[a]".into()]);
     } else if has_audio {
-        args.push("-map".into());
-        args.push("0:a".into());
+        args.extend(["-map".into(), "0:a".into()]);
     }
 
     match mode {
@@ -319,7 +323,7 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
 }
 
 fn build_capture_filter(cap: &CaptureConfig) -> String {
-    if cap.mode.eq_ignore_ascii_case("window") {
+    let base = if cap.mode.eq_ignore_ascii_case("window") {
         let mut opts = vec![
             format!("max_framerate={}", cap.framerate),
             format!("capture_cursor={}", if cap.capture_cursor { 1 } else { 0 }),
@@ -341,6 +345,12 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
             "vsrc_amf=monitor_index={}:framerate={}:capture_mode={}",
             cap.monitor_index, cap.framerate, cap.capture_mode
         )
+    };
+
+    if cap.hdr_tonemap {
+        format!("{base},hwdownload,format=p010le,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12")
+    } else {
+        base
     }
 }
 
@@ -406,6 +416,28 @@ fn append_audio_args(args: &mut Vec<String>, bitrate: &str, sample_rate: Option<
     if let Some(sr) = sample_rate {
         args.extend(["-ar".into(), sr.to_string()]);
     }
+}
+
+/// List DirectShow audio input device names discovered by ffmpeg.
+pub fn list_dshow_audio_devices() -> Vec<String> {
+    let Ok(output) = Command::new("ffmpeg")
+        .args(["-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut devices = Vec::new();
+    for line in stderr.lines() {
+        if line.contains("(audio)") {
+            if let Some(start) = line.find('"') {
+                if let Some(end) = line[start + 1..].find('"') {
+                    devices.push(line[start + 1..start + 1 + end].to_string());
+                }
+            }
+        }
+    }
+    devices
 }
 
 /// Print DirectShow devices discovered by ffmpeg.

@@ -1,0 +1,91 @@
+#[derive(Debug, Clone)]
+pub struct WindowEntry {
+    pub exe: String,
+    pub title: String,
+}
+
+impl WindowEntry {
+    /// Regex matching this executable name exactly in `gfxcapture`.
+    pub fn exe_regex(&self) -> String {
+        let escaped = self.exe.replace('.', r"\.");
+        format!("(?i)^{escaped}$")
+    }
+}
+
+/// Enumerate visible top-level windows on Windows for the `gfxcapture` picker.
+#[cfg(windows)]
+pub fn list_visible_windows() -> Vec<WindowEntry> {
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        IsWindowVisible,
+    };
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return 1;
+            }
+            let mut title_buf = vec![0u16; (len + 1) as usize];
+            let read = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            if read <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&title_buf[..read as usize]);
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return 1;
+            }
+
+            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc_handle.is_null() {
+                return 1;
+            }
+
+            let mut path_buf = vec![0u16; 512];
+            let mut size = path_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut size);
+            CloseHandle(proc_handle);
+            if ok == 0 || size == 0 {
+                return 1;
+            }
+
+            let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+            let exe = Path::new(&full)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            if exe.is_empty() {
+                return 1;
+            }
+
+            let list = &mut *(lparam as *mut Vec<WindowEntry>);
+            list.push(WindowEntry { exe, title });
+            1
+        }
+    }
+
+    let mut out: Vec<WindowEntry> = Vec::new();
+    unsafe {
+        let ptr = &mut out as *mut Vec<WindowEntry> as LPARAM;
+        EnumWindows(Some(enum_proc), ptr);
+    }
+    out.sort_by(|a, b| a.exe.to_lowercase().cmp(&b.exe.to_lowercase()));
+    out
+}
+
+#[cfg(not(windows))]
+pub fn list_visible_windows() -> Vec<WindowEntry> {
+    Vec::new()
+}

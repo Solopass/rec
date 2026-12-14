@@ -23,6 +23,7 @@ pub struct CaptureConfig {
     pub window_title: String,
     pub capture_cursor: bool,
     pub framerate: u32,
+    pub hdr_tonemap: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -52,6 +53,7 @@ pub struct VideoConfig {
 pub struct AudioConfig {
     pub enabled: bool,
     pub desktop_loopback: bool,
+    pub separate_tracks: bool,
     pub device: String,
     pub bitrate: String,
 }
@@ -64,6 +66,7 @@ pub struct OutputConfig {
     pub clip_dir: String,
     pub replay_buffer_seconds: u32,
     pub replay_segment_seconds: u32,
+    pub audio_cues: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -109,6 +112,7 @@ impl Default for CaptureConfig {
             window_title: String::new(),
             capture_cursor: true,
             framerate: 60,
+            hdr_tonemap: false,
         }
     }
 }
@@ -142,6 +146,7 @@ impl Default for AudioConfig {
         Self {
             enabled: false,
             desktop_loopback: true,
+            separate_tracks: true,
             device: String::new(),
             bitrate: "192k".into(),
         }
@@ -156,6 +161,7 @@ impl Default for OutputConfig {
             clip_dir: "clips".into(),
             replay_buffer_seconds: 30,
             replay_segment_seconds: 5,
+            audio_cues: true,
         }
     }
 }

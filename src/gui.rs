@@ -1,18 +1,22 @@
 use crate::config::Config;
-use crate::ffmpeg::{FfmpegProcess, ProgressStats, RunMode};
+use crate::ffmpeg::{self, FfmpegProcess, ProgressStats, RunMode};
 use crate::hotkeys::{HotkeyEvent, HotkeyListener};
 use crate::replay;
 use crate::telemetry::{TelemetryMonitor, TelemetrySnapshot};
-use chrono::Local;
+use crate::tray::{self, CueKind, TrayEvent, TrayHandle};
+use crate::windows_enum::{self, WindowEntry};
+use chrono::{DateTime, Local};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Recorder,
+    Library,
     Settings,
 }
 
@@ -24,12 +28,21 @@ enum ActiveKind {
     Streaming,
 }
 
+#[derive(Debug, Clone)]
+struct MediaFile {
+    path: PathBuf,
+    name: String,
+    kind: &'static str,
+    size_mb: f64,
+    modified: SystemTime,
+}
+
 pub fn run_gui(config_path: PathBuf) -> Result<(), String> {
     let cfg = Config::load(&config_path)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([680.0, 580.0])
-            .with_min_inner_size([560.0, 460.0]),
+            .with_inner_size([720.0, 620.0])
+            .with_min_inner_size([580.0, 480.0]),
         ..Default::default()
     };
 
@@ -49,17 +62,23 @@ struct RecApp {
     proc: Option<FfmpegProcess>,
     active_output: Option<PathBuf>,
     hotkeys: Option<HotkeyListener>,
+    tray: Option<TrayHandle>,
+    force_exit: bool,
     telemetry: TelemetryMonitor,
     last_telemetry: TelemetrySnapshot,
     last_stats: ProgressStats,
     last_sample: Instant,
     logs: VecDeque<String>,
     status_banner: String,
+    audio_devices: Vec<String>,
+    open_windows: Vec<WindowEntry>,
+    media_files: Vec<MediaFile>,
 }
 
 impl RecApp {
     fn new(config_path: PathBuf, cfg: Config) -> Self {
         let hotkeys = HotkeyListener::start(&cfg.hotkeys.start_stop, &cfg.hotkeys.save_clip).ok();
+        let tray = TrayHandle::start().ok();
         let mut logs = VecDeque::with_capacity(40);
         if hotkeys.is_some() {
             logs.push_back(format!(
@@ -69,7 +88,9 @@ impl RecApp {
         } else {
             logs.push_back("Note: global hotkeys unavailable (already registered?)".into());
         }
-        Self {
+        let audio_devices = ffmpeg::list_dshow_audio_devices();
+        let open_windows = windows_enum::list_visible_windows();
+        let mut app = Self {
             config_path,
             cfg,
             tab: Tab::Recorder,
@@ -77,13 +98,20 @@ impl RecApp {
             proc: None,
             active_output: None,
             hotkeys,
+            tray,
+            force_exit: false,
             telemetry: TelemetryMonitor::new(),
             last_telemetry: TelemetrySnapshot::default(),
             last_stats: ProgressStats::default(),
             last_sample: Instant::now() - Duration::from_secs(2),
             logs,
             status_banner: String::new(),
-        }
+            audio_devices,
+            open_windows,
+            media_files: Vec::new(),
+        };
+        app.refresh_library();
+        app
     }
 
     fn log(&mut self, msg: impl Into<String>) {
@@ -92,6 +120,14 @@ impl RecApp {
         }
         let ts = Local::now().format("%H:%M:%S");
         self.logs.push_back(format!("[{ts}] {}", msg.into()));
+    }
+
+    fn refresh_library(&mut self) {
+        let mut files = Vec::new();
+        collect_media_dir(Path::new(&self.cfg.output.record_dir), "Recording", &mut files);
+        collect_media_dir(Path::new(&self.cfg.output.clip_dir), "Clip", &mut files);
+        files.sort_by(|a, b| b.modified.cmp(&a.modified));
+        self.media_files = files;
     }
 
     fn start_record(&mut self) {
@@ -111,6 +147,7 @@ impl RecApp {
             },
         ) {
             Ok(p) => {
+                tray::play_cue(self.cfg.output.audio_cues, CueKind::Start);
                 self.log(format!("Recording -> {}", out.display()));
                 self.active_output = Some(out);
                 self.proc = Some(p);
@@ -140,6 +177,7 @@ impl RecApp {
         };
         match FfmpegProcess::spawn(&self.cfg, mode) {
             Ok(p) => {
+                tray::play_cue(self.cfg.output.audio_cues, CueKind::Start);
                 self.log(format!(
                     "Replay buffer started ({}s rolling)",
                     self.cfg.output.replay_buffer_seconds
@@ -163,6 +201,7 @@ impl RecApp {
         let target = format!("{}{}", self.cfg.stream.rtmp_url, self.cfg.stream.key.trim());
         match FfmpegProcess::spawn(&self.cfg, RunMode::Stream { rtmp_target: target }) {
             Ok(p) => {
+                tray::play_cue(self.cfg.output.audio_cues, CueKind::Start);
                 self.log(format!("Streaming -> {}", self.cfg.stream.rtmp_url));
                 self.active_output = None;
                 self.proc = Some(p);
@@ -175,11 +214,13 @@ impl RecApp {
     fn stop_active(&mut self) {
         if let Some(mut p) = self.proc.take() {
             let _ = p.stop(Duration::from_secs(5));
+            tray::play_cue(self.cfg.output.audio_cues, CueKind::Stop);
             if let Some(out) = self.active_output.take() {
                 self.log(format!("Saved {}", out.display()));
             } else {
                 self.log("Stopped");
             }
+            self.refresh_library();
         }
         self.kind = ActiveKind::Idle;
         self.last_stats = ProgressStats::default();
@@ -194,12 +235,16 @@ impl RecApp {
             self.cfg.output.replay_buffer_seconds,
             self.cfg.output.replay_segment_seconds,
         ) {
-            Ok(path) => self.log(format!("Saved clip -> {}", path.display())),
+            Ok(path) => {
+                tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
+                self.log(format!("Saved clip -> {}", path.display()));
+                self.refresh_library();
+            }
             Err(e) => self.log(format!("Clip save failed: {e}")),
         }
     }
 
-    fn poll_background(&mut self) {
+    fn poll_background(&mut self, ctx: &egui::Context) {
         if let Some(p) = self.proc.as_mut() {
             match p.try_wait() {
                 Ok(Some(status)) => {
@@ -215,6 +260,7 @@ impl RecApp {
                             self.log(format!("  {line}"));
                         }
                     }
+                    self.refresh_library();
                 }
                 Ok(None) => {
                     self.last_stats = p.stats();
@@ -247,6 +293,25 @@ impl RecApp {
             }
         }
 
+        let tray_events: Vec<TrayEvent> = self
+            .tray
+            .as_ref()
+            .map(|t| t.rx.try_iter().collect())
+            .unwrap_or_default();
+        for ev in tray_events {
+            match ev {
+                TrayEvent::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayEvent::Exit => {
+                    self.stop_active();
+                    self.force_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
         if self.last_sample.elapsed() >= Duration::from_millis(500) {
             let pid = self.proc.as_ref().map(|p| p.pid());
             self.last_telemetry = self.telemetry.sample(pid);
@@ -257,14 +322,23 @@ impl RecApp {
 
 impl eframe::App for RecApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_background();
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.force_exit && self.tray.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        self.poll_background(&ctx);
+        ctx.request_repaint_after(Duration::from_millis(250));
 
         egui::Panel::top("top_tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("rec");
                 ui.separator();
                 ui.selectable_value(&mut self.tab, Tab::Recorder, "Recorder");
+                if ui.selectable_value(&mut self.tab, Tab::Library, "Recordings & Clips").clicked() {
+                    self.refresh_library();
+                }
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, color) = match self.kind {
@@ -280,6 +354,7 @@ impl eframe::App for RecApp {
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Recorder => self.draw_recorder_tab(ui),
+            Tab::Library => self.draw_library_tab(ui),
             Tab::Settings => self.draw_settings_tab(ui),
         });
     }
@@ -315,49 +390,69 @@ impl RecApp {
             } else if ui.add_enabled(idle, egui::Button::new("Start Stream")).clicked() {
                 self.start_stream();
             }
+
+            if self.tray.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Minimize to Tray").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                });
+            }
         });
 
         ui.add_space(8.0);
         ui.group(|ui| {
             ui.label(egui::RichText::new("Live Telemetry").strong());
-            egui::Grid::new("telemetry_grid").num_columns(4).spacing([24.0, 6.0]).show(ui, |ui| {
-                let secs = self.last_stats.out_time_ms / 1000;
-                ui.label("Elapsed:");
-                ui.monospace(format!("{:02}:{:02}", secs / 60, secs % 60));
-                ui.label("System CPU:");
-                ui.monospace(format!("{:>5.1}%", self.last_telemetry.sys_cpu_pct));
-                ui.end_row();
+            egui::Grid::new("telemetry_grid")
+                .num_columns(4)
+                .spacing([20.0, 6.0])
+                .show(ui, |ui| {
+                    let secs = self.last_stats.out_time_ms / 1000;
+                    ui.label("Elapsed:");
+                    ui.monospace(format!("{:02}:{:02}", secs / 60, secs % 60));
+                    ui.label("System CPU:");
+                    ui.monospace(format!("{:>5.1}%", self.last_telemetry.sys_cpu_pct));
+                    ui.end_row();
 
-                ui.label("Encode FPS:");
-                ui.monospace(format!("{:>5.1} fps", self.last_stats.fps));
-                ui.label("System RAM:");
-                ui.monospace(format!(
-                    "{:.1} / {:.1} GB",
-                    self.last_telemetry.sys_mem_used_gb, self.last_telemetry.sys_mem_total_gb
-                ));
-                ui.end_row();
+                    ui.label("Encode FPS:");
+                    ui.monospace(format!("{:>5.1} fps", self.last_stats.fps));
+                    ui.label("System RAM:");
+                    ui.monospace(format!(
+                        "{:.1} / {:.1} GB",
+                        self.last_telemetry.sys_mem_used_gb, self.last_telemetry.sys_mem_total_gb
+                    ));
+                    ui.end_row();
 
-                ui.label("Bitrate:");
-                ui.monospace(format!("{:>5.1} Mbps", self.last_stats.bitrate_kbps / 1000.0));
-                ui.label("FFmpeg CPU / RAM:");
-                ui.monospace(format!(
-                    "{:.1}% / {:.0} MB",
-                    self.last_telemetry.ffmpeg_cpu_pct, self.last_telemetry.ffmpeg_mem_mb
-                ));
-                ui.end_row();
+                    ui.label("Bitrate:");
+                    ui.monospace(format!("{:>5.1} Mbps", self.last_stats.bitrate_kbps / 1000.0));
+                    ui.label("GPU 3D / VCN:");
+                    ui.monospace(format!(
+                        "{:>4.1}% / {:>4.1}%",
+                        self.last_telemetry.gpu_3d_pct, self.last_telemetry.gpu_vcn_pct
+                    ));
+                    ui.end_row();
 
-                ui.label("Output Size:");
-                ui.monospace(format!(
-                    "{:>6.1} MB",
-                    self.last_stats.total_bytes as f64 / (1024.0 * 1024.0)
-                ));
-                ui.label("rec CPU / RAM:");
-                ui.monospace(format!(
-                    "{:.1}% / {:.0} MB",
-                    self.last_telemetry.rec_cpu_pct, self.last_telemetry.rec_mem_mb
-                ));
-                ui.end_row();
-            });
+                    ui.label("Output Size:");
+                    ui.monospace(format!(
+                        "{:>6.1} MB",
+                        self.last_stats.total_bytes as f64 / (1024.0 * 1024.0)
+                    ));
+                    ui.label("VRAM (Dedicated):");
+                    ui.monospace(format!("{:.2} GB", self.last_telemetry.gpu_vram_gb));
+                    ui.end_row();
+
+                    ui.label("FFmpeg CPU / RAM:");
+                    ui.monospace(format!(
+                        "{:.1}% / {:.0} MB",
+                        self.last_telemetry.ffmpeg_cpu_pct, self.last_telemetry.ffmpeg_mem_mb
+                    ));
+                    ui.label("rec CPU / RAM:");
+                    ui.monospace(format!(
+                        "{:.1}% / {:.0} MB",
+                        self.last_telemetry.rec_cpu_pct, self.last_telemetry.rec_mem_mb
+                    ));
+                    ui.end_row();
+                });
         });
 
         ui.add_space(8.0);
@@ -369,6 +464,53 @@ impl RecApp {
                     ui.monospace(line);
                 }
             });
+    }
+
+    fn draw_library_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Refresh").clicked() {
+                self.refresh_library();
+            }
+            if ui.button("Open Recordings Folder").clicked() {
+                open_in_shell(Path::new(&self.cfg.output.record_dir));
+            }
+            if ui.button("Open Clips Folder").clicked() {
+                open_in_shell(Path::new(&self.cfg.output.clip_dir));
+            }
+        });
+        ui.separator();
+
+        if self.media_files.is_empty() {
+            ui.label("No recordings or clips yet.");
+            return;
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("library_grid")
+                .striped(true)
+                .num_columns(5)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.strong("Type");
+                    ui.strong("File");
+                    ui.strong("Size");
+                    ui.strong("Modified");
+                    ui.strong("Action");
+                    ui.end_row();
+
+                    for item in &self.media_files {
+                        ui.label(item.kind);
+                        ui.monospace(&item.name);
+                        ui.monospace(format!("{:.1} MB", item.size_mb));
+                        let dt: DateTime<Local> = item.modified.into();
+                        ui.monospace(dt.format("%Y-%m-%d %H:%M").to_string());
+                        if ui.button("Play").clicked() {
+                            open_in_shell(&item.path);
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
     }
 
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
@@ -417,6 +559,34 @@ impl RecApp {
                     ui.add(egui::DragValue::new(&mut self.cfg.capture.framerate).range(15..=240));
                     ui.end_row();
 
+                    ui.label("Pick open window:");
+                    ui.horizontal(|ui| {
+                        let preview = if self.cfg.capture.window_exe.is_empty() {
+                            "(select window)".to_string()
+                        } else {
+                            self.cfg.capture.window_exe.clone()
+                        };
+                        egui::ComboBox::from_id_salt("win_picker")
+                            .selected_text(preview)
+                            .show_ui(ui, |ui| {
+                                for w in &self.open_windows {
+                                    let label = format!("{} — {}", w.exe, truncate(&w.title, 36));
+                                    let regex = w.exe_regex();
+                                    if ui
+                                        .selectable_label(self.cfg.capture.window_exe == regex, label)
+                                        .clicked()
+                                    {
+                                        self.cfg.capture.window_exe = regex;
+                                        self.cfg.capture.mode = "window".into();
+                                    }
+                                }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            self.open_windows = windows_enum::list_visible_windows();
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Window exe regex:");
                     ui.text_edit_singleline(&mut self.cfg.capture.window_exe);
                     ui.end_row();
@@ -427,6 +597,10 @@ impl RecApp {
 
                     ui.label("Capture cursor:");
                     ui.checkbox(&mut self.cfg.capture.capture_cursor, "");
+                    ui.end_row();
+
+                    ui.label("HDR -> SDR tonemap:");
+                    ui.checkbox(&mut self.cfg.capture.hdr_tonemap, "");
                     ui.end_row();
                 });
             });
@@ -491,8 +665,29 @@ impl RecApp {
                     ui.checkbox(&mut self.cfg.audio.desktop_loopback, "");
                     ui.end_row();
 
+                    ui.label("Separate MKV tracks:");
+                    ui.checkbox(&mut self.cfg.audio.separate_tracks, "");
+                    ui.end_row();
+
                     ui.label("Mic dshow device:");
-                    ui.text_edit_singleline(&mut self.cfg.audio.device);
+                    ui.horizontal(|ui| {
+                        let current = if self.cfg.audio.device.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            self.cfg.audio.device.clone()
+                        };
+                        egui::ComboBox::from_id_salt("mic_picker")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.cfg.audio.device, String::new(), "(none)");
+                                for dev in &self.audio_devices {
+                                    ui.selectable_value(&mut self.cfg.audio.device, dev.clone(), dev);
+                                }
+                            });
+                        if ui.button("Refresh").clicked() {
+                            self.audio_devices = ffmpeg::list_dshow_audio_devices();
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Audio bitrate:");
@@ -522,6 +717,10 @@ impl RecApp {
                     ui.label("Segment seconds:");
                     ui.add(egui::DragValue::new(&mut self.cfg.output.replay_segment_seconds).range(1..=30));
                     ui.end_row();
+
+                    ui.label("Audio cues (beep):");
+                    ui.checkbox(&mut self.cfg.output.audio_cues, "");
+                    ui.end_row();
                 });
             });
 
@@ -549,5 +748,49 @@ impl RecApp {
                 });
             });
         });
+    }
+}
+
+fn collect_media_dir(dir: &Path, kind: &'static str, out: &mut Vec<MediaFile>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        out.push(MediaFile {
+            path,
+            name,
+            kind,
+            size_mb: meta.len() as f64 / (1024.0 * 1024.0),
+            modified,
+        });
+    }
+}
+
+fn open_in_shell(path: &Path) {
+    let _ = Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn();
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
     }
 }

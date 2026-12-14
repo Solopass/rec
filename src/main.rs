@@ -5,6 +5,8 @@ mod gui;
 mod hotkeys;
 mod replay;
 mod telemetry;
+mod tray;
+mod windows_enum;
 
 use chrono::Local;
 use clap::{Parser, Subcommand};

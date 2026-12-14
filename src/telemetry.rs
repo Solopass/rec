@@ -9,11 +9,16 @@ pub struct TelemetrySnapshot {
     pub rec_mem_mb: f64,
     pub ffmpeg_cpu_pct: f32,
     pub ffmpeg_mem_mb: f64,
+    pub gpu_3d_pct: f64,
+    pub gpu_vcn_pct: f64,
+    pub gpu_vram_gb: f64,
 }
 
 pub struct TelemetryMonitor {
     sys: System,
     self_pid: Pid,
+    #[cfg(windows)]
+    gpu_pdh: Option<GpuPdh>,
 }
 
 impl TelemetryMonitor {
@@ -21,7 +26,12 @@ impl TelemetryMonitor {
         let mut sys = System::new_all().expect("failed to initialize sysinfo::System");
         sys.refresh_all();
         let self_pid = Pid::from_u32(std::process::id());
-        Self { sys, self_pid }
+        Self {
+            sys,
+            self_pid,
+            #[cfg(windows)]
+            gpu_pdh: GpuPdh::new(),
+        }
     }
 
     pub fn sample(&mut self, ffmpeg_pid: Option<u32>) -> TelemetrySnapshot {
@@ -50,6 +60,15 @@ impl TelemetryMonitor {
             .map(|p| (p.cpu_usage(), p.memory() as f64 / (1024.0 * 1024.0)))
             .unwrap_or((0.0, 0.0));
 
+        #[cfg(windows)]
+        let (gpu_3d_pct, gpu_vcn_pct, gpu_vram_gb) = self
+            .gpu_pdh
+            .as_mut()
+            .map(|p| p.sample())
+            .unwrap_or((0.0, 0.0, 0.0));
+        #[cfg(not(windows))]
+        let (gpu_3d_pct, gpu_vcn_pct, gpu_vram_gb) = (0.0, 0.0, 0.0);
+
         const GB: f64 = 1024.0 * 1024.0 * 1024.0;
         TelemetrySnapshot {
             sys_cpu_pct: self.sys.global_cpu_usage(),
@@ -59,6 +78,146 @@ impl TelemetryMonitor {
             rec_mem_mb,
             ffmpeg_cpu_pct,
             ffmpeg_mem_mb,
+            gpu_3d_pct,
+            gpu_vcn_pct,
+            gpu_vram_gb,
         }
     }
+}
+
+#[cfg(windows)]
+struct GpuPdh {
+    query: isize,
+    c_3d: isize,
+    c_vcn: isize,
+    c_vram: isize,
+}
+
+#[cfg(windows)]
+impl GpuPdh {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Performance::{
+            PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW,
+        };
+
+        unsafe {
+            let mut query: isize = 0;
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 {
+                return None;
+            }
+            let p_3d = wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+            let p_vcn = wide(r"\GPU Engine(*engtype_Video Codec Engine)\Utilization Percentage");
+            let p_vram = wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+
+            let mut c_3d: isize = 0;
+            let mut c_vcn: isize = 0;
+            let mut c_vram: isize = 0;
+
+            let ok1 = PdhAddEnglishCounterW(query, p_3d.as_ptr(), 0, &mut c_3d) == 0;
+            let ok2 = PdhAddEnglishCounterW(query, p_vcn.as_ptr(), 0, &mut c_vcn) == 0;
+            let ok3 = PdhAddEnglishCounterW(query, p_vram.as_ptr(), 0, &mut c_vram) == 0;
+
+            if !ok1 && !ok2 && !ok3 {
+                PdhCloseQuery(query);
+                return None;
+            }
+
+            // Prime the first sample so rate counters have a baseline.
+            PdhCollectQueryData(query);
+            Some(Self {
+                query,
+                c_3d,
+                c_vcn,
+                c_vram,
+            })
+        }
+    }
+
+    fn sample(&mut self) -> (f64, f64, f64) {
+        use windows_sys::Win32::System::Performance::PdhCollectQueryData;
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return (0.0, 0.0, 0.0);
+            }
+            let g3d = sum_counter_array(self.c_3d).clamp(0.0, 100.0);
+            let vcn = sum_counter_array(self.c_vcn).clamp(0.0, 100.0);
+            let vram_bytes = max_counter_array(self.c_vram);
+            (g3d, vcn, vram_bytes / (1024.0 * 1024.0 * 1024.0))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GpuPdh {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Performance::PdhCloseQuery;
+        unsafe {
+            PdhCloseQuery(self.query);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn read_counter_values(counter: isize) -> Vec<f64> {
+    use windows_sys::Win32::System::Performance::{
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA, PdhGetFormattedCounterArrayW,
+    };
+
+    if counter == 0 {
+        return Vec::new();
+    }
+
+    let mut buf_size: u32 = 0;
+    let mut item_count: u32 = 0;
+    let status = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != PDH_MORE_DATA || buf_size == 0 {
+        return Vec::new();
+    }
+
+    let mut buf = vec![0u8; buf_size as usize];
+    let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+    let status2 = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            ptr,
+        )
+    };
+    if status2 != 0 {
+        return Vec::new();
+    }
+
+    let items = unsafe { std::slice::from_raw_parts(ptr, item_count as usize) };
+    items
+        .iter()
+        .filter(|it| it.FmtValue.CStatus == 0)
+        .map(|it| unsafe { it.FmtValue.Anonymous.doubleValue })
+        .collect()
+}
+
+#[cfg(windows)]
+unsafe fn sum_counter_array(counter: isize) -> f64 {
+    unsafe { read_counter_values(counter) }.into_iter().sum()
+}
+
+#[cfg(windows)]
+unsafe fn max_counter_array(counter: isize) -> f64 {
+    unsafe { read_counter_values(counter) }
+        .into_iter()
+        .fold(0.0_f64, f64::max)
+}
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
