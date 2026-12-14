@@ -193,7 +193,7 @@ impl RecApp {
             stall_alerted: false,
             auto_armed: false,
             auto_arm_suppressed: false,
-            last_watch_check: now,
+            last_watch_check: now.checked_sub(Duration::from_secs(5)).unwrap_or(now),
             watch_exes_text,
             logs,
             status_banner: String::new(),
@@ -296,17 +296,27 @@ impl RecState {
     }
 
     fn refresh_library(&mut self) {
+        self.delete_confirm = None;
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut files = Vec::new();
         collect_media_dir(
             &self.cfg.resolve_dir(&self.cfg.output.record_dir),
             "Recording",
+            &["mkv", "mp4"],
             &mut seen,
             &mut files,
         );
         collect_media_dir(
             &self.cfg.resolve_dir(&self.cfg.output.clip_dir),
             "Clip",
+            &["mkv", "mp4"],
+            &mut seen,
+            &mut files,
+        );
+        collect_media_dir(
+            &self.cfg.resolve_dir(&self.cfg.output.screenshot_dir),
+            "Screenshot",
+            &["png"],
             &mut seen,
             &mut files,
         );
@@ -443,7 +453,12 @@ impl RecState {
 
     fn stop_active(&mut self) {
         self.pending_clip_at = None;
-        if self.auto_armed {
+        if self.auto_armed
+            || (!self.cfg.capture.watch_exes.is_empty()
+                && self
+                    .telemetry
+                    .any_process_running(&self.cfg.capture.watch_exes))
+        {
             self.auto_armed = false;
             self.auto_arm_suppressed = true;
         }
@@ -792,6 +807,7 @@ impl RecState {
                                 );
                             }
                             self.log(format!("Saved screenshot -> {}", path.display()));
+                            self.refresh_library();
                         }
                         Err(e) => self.log(format!("Screenshot failed: {e}")),
                     }
@@ -925,6 +941,7 @@ impl eframe::App for RecApp {
             ui.horizontal(|ui| {
                 ui.heading("rec");
                 ui.separator();
+                let prev_tab = st.tab;
                 ui.selectable_value(&mut st.tab, Tab::Recorder, "Recorder");
                 if ui
                     .selectable_value(&mut st.tab, Tab::Library, "Recordings & Clips")
@@ -933,6 +950,9 @@ impl eframe::App for RecApp {
                     st.refresh_library();
                 }
                 ui.selectable_value(&mut st.tab, Tab::Settings, "Settings");
+                if prev_tab == Tab::Library && st.tab != Tab::Library {
+                    st.delete_confirm = None;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let (label, color) = match st.kind {
                         ActiveKind::Idle => ("IDLE", egui::Color32::GRAY),
@@ -1109,6 +1129,9 @@ impl RecState {
             if ui.button("Open Clips Folder").clicked() {
                 open_in_shell(&self.cfg.resolve_dir(&self.cfg.output.clip_dir), true);
             }
+            if ui.button("Open Screenshots Folder").clicked() {
+                open_in_shell(&self.cfg.resolve_dir(&self.cfg.output.screenshot_dir), true);
+            }
             ui.separator();
             ui.label("Search:");
             ui.text_edit_singleline(&mut self.library_filter);
@@ -1223,8 +1246,9 @@ impl RecState {
                                     Err(e) => self.log(format!("Clipboard copy failed: {e}")),
                                 }
                             }
+                            let is_image = item.kind == "Screenshot";
                             if ui
-                                .add_enabled(!is_active, egui::Button::new("Trim"))
+                                .add_enabled(!is_active && !is_image, egui::Button::new("Trim"))
                                 .clicked()
                             {
                                 self.trim_target = Some(item.path.clone());
@@ -1239,7 +1263,7 @@ impl RecState {
                                     wake();
                                 });
                             }
-                            let busy = self.job_rx.is_some() || is_active;
+                            let busy = self.job_rx.is_some() || is_active || is_image;
                             for mb in [10.0_f64, 25.0_f64] {
                                 if ui
                                     .add_enabled(
@@ -1752,15 +1776,17 @@ impl RecState {
 fn collect_media_dir(
     dir: &Path,
     kind: &'static str,
+    exts: &[&str],
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<MediaFile>,
 ) {
-    collect_media_dir_depth(dir, kind, 0, seen, out);
+    collect_media_dir_depth(dir, kind, exts, 0, seen, out);
 }
 
 fn collect_media_dir_depth(
     dir: &Path,
     kind: &'static str,
+    exts: &[&str],
     depth: u8,
     seen: &mut HashSet<PathBuf>,
     out: &mut Vec<MediaFile>,
@@ -1771,11 +1797,11 @@ fn collect_media_dir_depth(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() && depth == 0 {
-            collect_media_dir_depth(&path, kind, 1, seen, out);
+            collect_media_dir_depth(&path, kind, exts, 1, seen, out);
             continue;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext != "mkv" && ext != "mp4" {
+        if !exts.iter().any(|e| ext.eq_ignore_ascii_case(e)) {
             continue;
         }
         let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());

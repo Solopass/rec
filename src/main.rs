@@ -282,6 +282,7 @@ fn run_record(
     let mut telemetry = TelemetryMonitor::new();
     let deadline = duration.map(|s| Instant::now() + Duration::from_secs(s));
     let mut last_print = Instant::now();
+    let mut pending_clip_at: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some(limit) = deadline {
@@ -330,32 +331,65 @@ fn run_record(
                         }
                     }
                     HotkeyEvent::SaveClip => {
-                        let (target_clip_dir, prefix) = resolve_clip_target(cfg);
-                        match replay::save_clip_from_recording(
-                            &output_path,
-                            &target_clip_dir,
-                            cfg.output.replay_buffer_seconds,
-                            Some(proc.stats().out_time_ms),
-                            prefix.as_deref(),
-                        ) {
-                            Ok(path) => {
-                                println!("\nsaved clip -> {}", path.display());
-                                let pruned = replay::enforce_storage_cap(
-                                    &cfg.resolve_dir(&cfg.output.record_dir),
-                                    &cfg.resolve_dir(&cfg.output.clip_dir),
-                                    cfg.output.max_storage_gb,
-                                );
-                                if pruned > 0 {
-                                    println!("pruned {pruned} old file(s) for storage cap");
+                        let delay = cfg.output.post_clip_seconds;
+                        if delay == 0 {
+                            let (target_clip_dir, prefix) = resolve_clip_target(cfg);
+                            match replay::save_clip_from_recording(
+                                &output_path,
+                                &target_clip_dir,
+                                cfg.output.replay_buffer_seconds,
+                                Some(proc.stats().out_time_ms),
+                                prefix.as_deref(),
+                            ) {
+                                Ok(path) => {
+                                    println!("\nsaved clip -> {}", path.display());
+                                    let pruned = replay::enforce_storage_cap(
+                                        &cfg.resolve_dir(&cfg.output.record_dir),
+                                        &cfg.resolve_dir(&cfg.output.clip_dir),
+                                        cfg.output.max_storage_gb,
+                                    );
+                                    if pruned > 0 {
+                                        println!("pruned {pruned} old file(s) for storage cap");
+                                    }
                                 }
+                                Err(e) => eprintln!("\nclip save failed: {e}"),
                             }
-                            Err(e) => eprintln!("\nclip save failed: {e}"),
+                        } else {
+                            pending_clip_at =
+                                Some(Instant::now() + Duration::from_secs(delay as u64));
+                            println!("\nclip queued — capturing {delay}s more...");
                         }
                     }
                 }
             }
             if stop_now {
                 break;
+            }
+        }
+        if let Some(clip_due) = pending_clip_at {
+            if Instant::now() >= clip_due {
+                pending_clip_at = None;
+                let (target_clip_dir, prefix) = resolve_clip_target(cfg);
+                match replay::save_clip_from_recording(
+                    &output_path,
+                    &target_clip_dir,
+                    cfg.output.replay_buffer_seconds,
+                    Some(proc.stats().out_time_ms),
+                    prefix.as_deref(),
+                ) {
+                    Ok(path) => {
+                        println!("\nsaved clip -> {}", path.display());
+                        let pruned = replay::enforce_storage_cap(
+                            &cfg.resolve_dir(&cfg.output.record_dir),
+                            &cfg.resolve_dir(&cfg.output.clip_dir),
+                            cfg.output.max_storage_gb,
+                        );
+                        if pruned > 0 {
+                            println!("pruned {pruned} old file(s) for storage cap");
+                        }
+                    }
+                    Err(e) => eprintln!("\nclip save failed: {e}"),
+                }
             }
         }
         thread::sleep(Duration::from_millis(100));
@@ -382,6 +416,8 @@ fn print_status(line: &str) {
 }
 
 fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
+    let _daemon_guard = instance::SingleInstance::acquire("Local\\RecCliDaemonMutex", "")?
+        .ok_or_else(|| "another rec replay/watch daemon is already running".to_string())?;
     let replay_dir = cfg.resolve_dir(&cfg.output.replay_dir);
     let clip_dir = cfg.resolve_dir(&cfg.output.clip_dir);
     fs::create_dir_all(&replay_dir)
@@ -566,6 +602,8 @@ fn run_stream(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
 }
 
 fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
+    let _daemon_guard = instance::SingleInstance::acquire("Local\\RecCliDaemonMutex", "")?
+        .ok_or_else(|| "another rec replay/watch daemon is already running".to_string())?;
     let hotkeys = HotkeyListener::start(
         &cfg.hotkeys.start_stop,
         &cfg.hotkeys.save_clip,
@@ -578,6 +616,7 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
     );
 
     let mut active: Option<(FfmpegProcess, PathBuf)> = None;
+    let mut pending_clip_at: Option<Instant> = None;
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some((proc, path)) = active.as_mut() {
@@ -631,28 +670,65 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                     }
                 }
                 HotkeyEvent::SaveClip => {
-                    if let Some((proc, path)) = &active {
-                        let (target_clip_dir, prefix) = resolve_clip_target(cfg);
-                        match replay::save_clip_from_recording(
-                            path,
-                            &target_clip_dir,
-                            cfg.output.replay_buffer_seconds,
-                            Some(proc.stats().out_time_ms),
-                            prefix.as_deref(),
-                        ) {
-                            Ok(clip_path) => {
-                                println!("saved clip -> {}", clip_path.display());
-                                let pruned = replay::enforce_storage_cap(
-                                    &cfg.resolve_dir(&cfg.output.record_dir),
-                                    &cfg.resolve_dir(&cfg.output.clip_dir),
-                                    cfg.output.max_storage_gb,
-                                );
-                                if pruned > 0 {
-                                    println!("pruned {pruned} old file(s) for storage cap");
+                    if active.is_some() {
+                        let delay = cfg.output.post_clip_seconds;
+                        if delay == 0 {
+                            if let Some((proc, path)) = &active {
+                                let (target_clip_dir, prefix) = resolve_clip_target(cfg);
+                                match replay::save_clip_from_recording(
+                                    path,
+                                    &target_clip_dir,
+                                    cfg.output.replay_buffer_seconds,
+                                    Some(proc.stats().out_time_ms),
+                                    prefix.as_deref(),
+                                ) {
+                                    Ok(clip_path) => {
+                                        println!("saved clip -> {}", clip_path.display());
+                                        let pruned = replay::enforce_storage_cap(
+                                            &cfg.resolve_dir(&cfg.output.record_dir),
+                                            &cfg.resolve_dir(&cfg.output.clip_dir),
+                                            cfg.output.max_storage_gb,
+                                        );
+                                        if pruned > 0 {
+                                            println!("pruned {pruned} old file(s) for storage cap");
+                                        }
+                                    }
+                                    Err(e) => eprintln!("clip save failed: {e}"),
                                 }
                             }
-                            Err(e) => eprintln!("clip save failed: {e}"),
+                        } else {
+                            pending_clip_at =
+                                Some(Instant::now() + Duration::from_secs(delay as u64));
+                            println!("clip queued — capturing {delay}s more...");
                         }
+                    }
+                }
+            }
+        }
+        if let Some(clip_due) = pending_clip_at {
+            if Instant::now() >= clip_due {
+                pending_clip_at = None;
+                if let Some((proc, path)) = &active {
+                    let (target_clip_dir, prefix) = resolve_clip_target(cfg);
+                    match replay::save_clip_from_recording(
+                        path,
+                        &target_clip_dir,
+                        cfg.output.replay_buffer_seconds,
+                        Some(proc.stats().out_time_ms),
+                        prefix.as_deref(),
+                    ) {
+                        Ok(clip_path) => {
+                            println!("saved clip -> {}", clip_path.display());
+                            let pruned = replay::enforce_storage_cap(
+                                &cfg.resolve_dir(&cfg.output.record_dir),
+                                &cfg.resolve_dir(&cfg.output.clip_dir),
+                                cfg.output.max_storage_gb,
+                            );
+                            if pruned > 0 {
+                                println!("pruned {pruned} old file(s) for storage cap");
+                            }
+                        }
+                        Err(e) => eprintln!("clip save failed: {e}"),
                     }
                 }
             }

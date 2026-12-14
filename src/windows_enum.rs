@@ -25,18 +25,33 @@ impl WindowEntry {
 #[cfg(windows)]
 pub fn list_visible_windows() -> Vec<WindowEntry> {
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsWindowVisible,
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
     };
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            if (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0 {
+                return 1;
+            }
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) == 0
+                || rect.right <= rect.left
+                || rect.bottom <= rect.top
+            {
                 return 1;
             }
             let len = GetWindowTextLengthW(hwnd);

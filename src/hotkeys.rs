@@ -70,6 +70,13 @@ fn parse_vk(key: &str) -> Result<u32, String> {
             }
         }
     }
+    if let Some(num) = upper.strip_prefix("NUMPAD") {
+        if let Ok(n) = num.parse::<u32>() {
+            if n <= 9 {
+                return Ok(0x60 + n); // VK_NUMPAD0 = 0x60
+            }
+        }
+    }
     match upper.as_str() {
         "SPACE" => Ok(0x20),
         "ENTER" | "RETURN" => Ok(0x0D),
@@ -81,6 +88,22 @@ fn parse_vk(key: &str) -> Result<u32, String> {
         "END" => Ok(0x23),
         "PAGEUP" => Ok(0x21),
         "PAGEDOWN" => Ok(0x22),
+        "PRINTSCREEN" | "PRTSC" | "SNAPSHOT" => Ok(0x2C),
+        "PAUSE" => Ok(0x13),
+        "UP" => Ok(0x26),
+        "DOWN" => Ok(0x28),
+        "LEFT" => Ok(0x25),
+        "RIGHT" => Ok(0x27),
+        "BACKTICK" | "GRAVE" | "`" => Ok(0xC0),
+        "MINUS" | "-" => Ok(0xBD),
+        "EQUALS" | "=" => Ok(0xBB),
+        "[" => Ok(0xDB),
+        "]" => Ok(0xDD),
+        ";" => Ok(0xBA),
+        "'" => Ok(0xDE),
+        "," => Ok(0xBC),
+        "." => Ok(0xBE),
+        "/" => Ok(0xBF),
         _ => Err(format!("unsupported hotkey '{key}'")),
     }
 }
@@ -249,5 +272,16 @@ mod tests {
     #[test]
     fn rejects_typo_or_multi_key_hotkey() {
         assert!(parse_hotkey("Ctrl+Shfit+R").is_err());
+    }
+
+    #[test]
+    fn parses_printscreen_and_numpad() {
+        let (m1, vk1) = parse_hotkey("Ctrl+PrintScreen").unwrap();
+        assert_eq!(m1, 0x4000 | 0x0002);
+        assert_eq!(vk1, 0x2C);
+
+        let (m2, vk2) = parse_hotkey("Alt+Numpad1").unwrap();
+        assert_eq!(m2, 0x4000 | 0x0001);
+        assert_eq!(vk2, 0x61);
     }
 }

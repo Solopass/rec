@@ -212,6 +212,8 @@ impl FfmpegProcess {
             let _ = stdin.write_all(b"q\n");
             let _ = stdin.flush();
         }
+        // Close WASAPI loopback stream so FFmpeg sees clean audio EOF immediately.
+        self._loopback.take();
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -315,7 +317,7 @@ pub fn build_args_with_pipe(
             ""
         };
         filter_parts.push(format!(
-            "[0:a]{mic_filter_in}amix=inputs=2:duration=first:dropout_transition=0:normalize=0{limiter}[a]"
+            "[0:a]aresample=48000:async=1:first_pts=0[a0];{mic_filter_in}aresample=48000:async=1:first_pts=0[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{limiter}[a]"
         ));
     }
 
@@ -397,6 +399,7 @@ pub fn build_args_with_pipe(
             stream_video.bitrate = cfg.stream.bitrate.clone();
             stream_video.max_bitrate = cfg.stream.max_bitrate.clone();
             stream_video.bufsize = cfg.stream.bufsize.clone();
+            stream_video.preencode = false;
             append_video_args(&mut args, &stream_video, cfg.stream.gop);
 
             if has_audio {
@@ -829,7 +832,7 @@ mod tests {
         let joined = args.join(" ");
         assert!(
             joined.contains(
-                "amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=false[a]"
+                "[0:a]aresample=48000:async=1:first_pts=0[a0];[1:a]aresample=48000:async=1:first_pts=0[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=false[a]"
             )
         );
     }
