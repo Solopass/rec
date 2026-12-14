@@ -7,7 +7,16 @@ pub struct WindowEntry {
 impl WindowEntry {
     /// Regex matching this executable name exactly in `gfxcapture`.
     pub fn exe_regex(&self) -> String {
-        let escaped = self.exe.replace('.', r"\.");
+        let mut escaped = String::with_capacity(self.exe.len() + 8);
+        for ch in self.exe.chars() {
+            if matches!(
+                ch,
+                '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+            ) {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
         format!("(?i)^{escaped}$")
     }
 }
@@ -88,4 +97,18 @@ pub fn list_visible_windows() -> Vec<WindowEntry> {
 #[cfg(not(windows))]
 pub fn list_visible_windows() -> Vec<WindowEntry> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_regex_metacharacters_in_exe_name() {
+        let w = WindowEntry {
+            exe: "Notepad++.exe".into(),
+            title: "untitled".into(),
+        };
+        assert_eq!(w.exe_regex(), r"(?i)^Notepad\+\+\.exe$");
+    }
 }

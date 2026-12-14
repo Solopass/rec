@@ -1,5 +1,8 @@
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
+
+pub type Wakeup = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
@@ -78,10 +81,21 @@ fn parse_vk(key: &str) -> Result<u32, String> {
 #[cfg(windows)]
 impl HotkeyListener {
     pub fn start(start_stop: &str, save_clip: &str, screenshot: &str) -> Result<Self, String> {
+        Self::start_with_wakeup(start_stop, save_clip, screenshot, None)
+    }
+
+    pub fn start_with_wakeup(
+        start_stop: &str,
+        save_clip: &str,
+        screenshot: &str,
+        wakeup: Option<Wakeup>,
+    ) -> Result<Self, String> {
         use std::sync::mpsc::channel;
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WM_HOTKEY,
+        };
 
         let (m1, k1) = parse_hotkey(start_stop)?;
         let (m2, k2) = parse_hotkey(save_clip)?;
@@ -114,9 +128,11 @@ impl HotkeyListener {
                 let _ = tid_tx.send(Err("failed to register global hotkey (already in use?)".into()));
                 return;
             }
+            let mut msg: MSG = std::mem::zeroed();
+            // Force message queue creation before exposing `tid` to Drop::PostThreadMessageW.
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
             let _ = tid_tx.send(Ok(tid));
 
-            let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 if msg.message == WM_HOTKEY {
                     let ev = match msg.wParam {
@@ -128,6 +144,9 @@ impl HotkeyListener {
                     if let Some(ev) = ev {
                         if tx.send(ev).is_err() {
                             break;
+                        }
+                        if let Some(w) = &wakeup {
+                            w();
                         }
                     }
                 }
@@ -168,6 +187,15 @@ impl Drop for HotkeyListener {
 #[cfg(not(windows))]
 impl HotkeyListener {
     pub fn start(_start_stop: &str, _save_clip: &str, _screenshot: &str) -> Result<Self, String> {
+        Self::start_with_wakeup(_start_stop, _save_clip, _screenshot, None)
+    }
+
+    pub fn start_with_wakeup(
+        _start_stop: &str,
+        _save_clip: &str,
+        _screenshot: &str,
+        _wakeup: Option<Wakeup>,
+    ) -> Result<Self, String> {
         let (_tx, rx) = mpsc::channel();
         Ok(Self { rx, handle: None })
     }

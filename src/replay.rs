@@ -1,8 +1,22 @@
+use crate::ffmpeg::ffmpeg_command;
 use chrono::Local;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime};
+
+/// Remove stale `seg*.mkv` files from `replay_dir` before starting a new replay buffer.
+pub fn clear_segments(replay_dir: &Path) {
+    let Ok(entries) = fs::read_dir(replay_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("seg") && name.ends_with(".mkv") {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 /// Calculate how many rolling segments to keep so `buffer_seconds` of closed
 /// segments are always available alongside the actively-written segment.
@@ -42,8 +56,14 @@ pub fn save_clip(
     let start = segments.len().saturating_sub(max_segments);
     let chosen: Vec<PathBuf> = segments[start..].iter().map(|(p, _)| p.clone()).collect();
 
-    let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let out_path = clip_dir.join(format!("clip_{stamp}.mkv"));
+    let now_local = Local::now();
+    let stamp = now_local.format("%Y-%m-%d_%H-%M-%S_%3f");
+    let mut out_path = clip_dir.join(format!("clip_{stamp}.mkv"));
+    let mut suffix = 1u32;
+    while out_path.exists() {
+        out_path = clip_dir.join(format!("clip_{stamp}_{suffix}.mkv"));
+        suffix += 1;
+    }
 
     if chosen.len() == 1 {
         fs::copy(&chosen[0], &out_path)
@@ -51,7 +71,11 @@ pub fn save_clip(
         return Ok(out_path);
     }
 
-    let list_path = replay_dir.join("concat_list.txt");
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let list_path = replay_dir.join(format!("concat_list_{}_{millis}.txt", std::process::id()));
     let list_body = chosen
         .iter()
         .map(|p| {
@@ -67,7 +91,7 @@ pub fn save_clip(
     fs::write(&list_path, list_body)
         .map_err(|e| format!("failed to write concat list: {e}"))?;
 
-    let status = Command::new("ffmpeg")
+    let status = ffmpeg_command()
         .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list_path)
         .args(["-c", "copy"])

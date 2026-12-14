@@ -125,6 +125,14 @@ fn run() -> Result<(), String> {
                 cfg.output.replay_segment_seconds,
             )?;
             println!("saved clip -> {}", path.display());
+            let pruned = replay::enforce_storage_cap(
+                Path::new(&cfg.output.record_dir),
+                Path::new(&cfg.output.clip_dir),
+                cfg.output.max_storage_gb,
+            );
+            if pruned > 0 {
+                println!("pruned {pruned} old file(s) for storage cap");
+            }
             Ok(())
         }
         Commands::Screenshot { out } => {
@@ -146,7 +154,13 @@ fn make_recording_path(cfg: &Config) -> Result<PathBuf, String> {
     let dir = Path::new(&cfg.output.record_dir);
     fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
-    Ok(dir.join(format!("{stamp}.mkv")))
+    let mut path = dir.join(format!("{stamp}.mkv"));
+    let mut suffix = 1u32;
+    while path.exists() {
+        path = dir.join(format!("{stamp}_{suffix}.mkv"));
+        suffix += 1;
+    }
+    Ok(path)
 }
 
 fn run_record(
@@ -213,7 +227,22 @@ fn run_record(
             last_print = Instant::now();
         }
         if let Some(hk) = &hotkeys {
-            if let Ok(HotkeyEvent::StartStop) = hk.rx.try_recv() {
+            let mut stop_now = false;
+            while let Ok(ev) = hk.rx.try_recv() {
+                match ev {
+                    HotkeyEvent::StartStop => {
+                        stop_now = true;
+                        break;
+                    }
+                    HotkeyEvent::Screenshot => {
+                        if let Ok(path) = ffmpeg::take_screenshot(cfg, None) {
+                            println!("\nsaved screenshot -> {}", path.display());
+                        }
+                    }
+                    HotkeyEvent::SaveClip => {}
+                }
+            }
+            if stop_now {
                 break;
             }
         }
@@ -224,6 +253,14 @@ fn run_record(
     proc.stop(Duration::from_secs(5))
         .map_err(|e| format!("failed to stop ffmpeg: {e}"))?;
     println!("saved {}", output_path.display());
+    let pruned = replay::enforce_storage_cap(
+        Path::new(&cfg.output.record_dir),
+        Path::new(&cfg.output.clip_dir),
+        cfg.output.max_storage_gb,
+    );
+    if pruned > 0 {
+        println!("pruned {pruned} old file(s) for storage cap");
+    }
     Ok(())
 }
 
@@ -237,6 +274,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
     let clip_dir = PathBuf::from(&cfg.output.clip_dir);
     fs::create_dir_all(&replay_dir)
         .map_err(|e| format!("failed to create {}: {e}", replay_dir.display()))?;
+    replay::clear_segments(&replay_dir);
 
     let wrap_count = replay::compute_wrap_count(
         cfg.output.replay_buffer_seconds,
@@ -261,6 +299,8 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
     let mut proc = FfmpegProcess::spawn(cfg, mode.clone())
         .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
     let mut last_print = Instant::now();
+    let mut spawned_at = Instant::now();
+    let mut fast_failures = 0u32;
 
     while !stop_flag.load(Ordering::SeqCst) {
         if let Some(status) = proc.try_wait().map_err(|e| e.to_string())? {
@@ -268,10 +308,21 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
             for line in proc.stderr_tail() {
                 eprintln!("ffmpeg: {line}");
             }
+            if spawned_at.elapsed() < Duration::from_secs(10) {
+                fast_failures += 1;
+                if fast_failures >= 5 {
+                    return Err(format!(
+                        "replay buffer aborted after {fast_failures} consecutive fast failures ({status})"
+                    ));
+                }
+            } else {
+                fast_failures = 0;
+            }
             eprintln!("ffmpeg exited ({status}), restarting replay buffer...");
             thread::sleep(Duration::from_secs(1));
             proc = FfmpegProcess::spawn(cfg, mode.clone())
                 .map_err(|e| format!("failed to restart ffmpeg: {e}"))?;
+            spawned_at = Instant::now();
         }
 
         if last_print.elapsed() >= Duration::from_millis(500) {
@@ -289,7 +340,17 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                         cfg.output.replay_buffer_seconds,
                         cfg.output.replay_segment_seconds,
                     ) {
-                        Ok(path) => println!("saved clip -> {}", path.display()),
+                        Ok(path) => {
+                            println!("saved clip -> {}", path.display());
+                            let pruned = replay::enforce_storage_cap(
+                                Path::new(&cfg.output.record_dir),
+                                &clip_dir,
+                                cfg.output.max_storage_gb,
+                            );
+                            if pruned > 0 {
+                                println!("pruned {pruned} old file(s) for storage cap");
+                            }
+                        }
                         Err(e) => eprintln!("clip save failed: {e}"),
                     }
                 }
@@ -317,7 +378,11 @@ fn run_stream(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
     if cfg.stream.key.trim().is_empty() {
         return Err("stream.key in rec.toml is empty".into());
     }
-    let target = format!("{}{}", cfg.stream.rtmp_url, cfg.stream.key.trim());
+    let target = format!(
+        "{}/{}",
+        cfg.stream.rtmp_url.trim_end_matches('/'),
+        cfg.stream.key.trim()
+    );
     println!("streaming to {}", cfg.stream.rtmp_url);
 
     let mut proc = FfmpegProcess::spawn(cfg, RunMode::Stream { rtmp_target: target })
@@ -366,22 +431,40 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
             }
         }
 
-        while let Ok(HotkeyEvent::StartStop) = hotkeys.rx.try_recv() {
-            if let Some((mut proc, path)) = active.take() {
-                println!("stopping recording...");
-                let _ = proc.stop(Duration::from_secs(5));
-                println!("saved {}", path.display());
-            } else {
-                let path = make_recording_path(cfg)?;
-                println!("recording -> {}", path.display());
-                let proc = FfmpegProcess::spawn(
-                    cfg,
-                    RunMode::Record {
-                        output_path: path.clone(),
-                    },
-                )
-                .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
-                active = Some((proc, path));
+        while let Ok(ev) = hotkeys.rx.try_recv() {
+            match ev {
+                HotkeyEvent::StartStop => {
+                    if let Some((mut proc, path)) = active.take() {
+                        println!("stopping recording...");
+                        let _ = proc.stop(Duration::from_secs(5));
+                        println!("saved {}", path.display());
+                        let pruned = replay::enforce_storage_cap(
+                            Path::new(&cfg.output.record_dir),
+                            Path::new(&cfg.output.clip_dir),
+                            cfg.output.max_storage_gb,
+                        );
+                        if pruned > 0 {
+                            println!("pruned {pruned} old file(s) for storage cap");
+                        }
+                    } else {
+                        let path = make_recording_path(cfg)?;
+                        println!("recording -> {}", path.display());
+                        let proc = FfmpegProcess::spawn(
+                            cfg,
+                            RunMode::Record {
+                                output_path: path.clone(),
+                            },
+                        )
+                        .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+                        active = Some((proc, path));
+                    }
+                }
+                HotkeyEvent::Screenshot => {
+                    if let Ok(path) = ffmpeg::take_screenshot(cfg, None) {
+                        println!("saved screenshot -> {}", path.display());
+                    }
+                }
+                HotkeyEvent::SaveClip => {}
             }
         }
 
@@ -391,6 +474,14 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
     if let Some((mut proc, path)) = active {
         let _ = proc.stop(Duration::from_secs(5));
         println!("saved {}", path.display());
+        let pruned = replay::enforce_storage_cap(
+            Path::new(&cfg.output.record_dir),
+            Path::new(&cfg.output.clip_dir),
+            cfg.output.max_storage_gb,
+        );
+        if pruned > 0 {
+            println!("pruned {pruned} old file(s) for storage cap");
+        }
     }
     Ok(())
 }

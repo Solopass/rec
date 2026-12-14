@@ -46,6 +46,8 @@ impl LoopbackPipe {
                     }
                 }
             };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_nodelay(true);
             if let Err(e) = stream_loopback_to_writer(&mut stream, &stop_ref) {
                 eprintln!("wasapi loopback ended: {e}");
@@ -109,28 +111,60 @@ fn stream_loopback_to_writer<W: Write>(writer: &mut W, stop: &AtomicBool) -> Res
 
     let bytes_per_frame = desired_format.get_blockalign() as usize; // 8 bytes (2 * f32)
     let mut queue: VecDeque<u8> = VecDeque::with_capacity(48000 * bytes_per_frame);
-    let silence_10ms = vec![0u8; 480 * bytes_per_frame];
     let mut last_write = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
-        let _ = capture_client.read_from_device_to_deque(&mut queue);
+        if let Err(e) = capture_client.read_from_device_to_deque(&mut queue) {
+            let _ = audio_client.stop_stream();
+            return Err(format!("audio capture read failed: {e}"));
+        }
 
         if !queue.is_empty() {
             let chunk: Vec<u8> = queue.drain(..).collect();
-            if writer.write_all(&chunk).is_err() {
-                break;
-            }
-            last_write = Instant::now();
-        } else if last_write.elapsed() >= Duration::from_millis(10) {
-            if writer.write_all(&silence_10ms).is_err() {
+            if !write_chunk(writer, &chunk, stop) {
                 break;
             }
             last_write = Instant::now();
         } else {
-            thread::sleep(Duration::from_millis(5));
+            let elapsed_ms = last_write.elapsed().as_millis().min(200) as usize;
+            if elapsed_ms >= 10 {
+                let silence = vec![0u8; elapsed_ms * 48 * bytes_per_frame];
+                if !write_chunk(writer, &silence, stop) {
+                    break;
+                }
+                last_write += Duration::from_millis(elapsed_ms as u64);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
     let _ = audio_client.stop_stream();
     Ok(())
+}
+
+#[cfg(windows)]
+fn write_chunk<W: Write>(writer: &mut W, data: &[u8], stop: &AtomicBool) -> bool {
+    let mut offset = 0;
+    while offset < data.len() {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        match writer.write(&data[offset..]) {
+            Ok(0) => return false,
+            Ok(n) => offset += n,
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }

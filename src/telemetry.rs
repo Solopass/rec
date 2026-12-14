@@ -49,15 +49,26 @@ impl TelemetryMonitor {
             ProcessRefreshKind::everything(),
         );
 
+        let cpu_count = self.sys.cpus().len().max(1) as f32;
         let (rec_cpu_pct, rec_mem_mb) = self
             .sys
             .process(self.self_pid)
-            .map(|p| (p.cpu_usage(), p.memory() as f64 / (1024.0 * 1024.0)))
+            .map(|p| {
+                (
+                    p.cpu_usage() / cpu_count,
+                    p.memory() as f64 / (1024.0 * 1024.0),
+                )
+            })
             .unwrap_or((0.0, 0.0));
 
         let (ffmpeg_cpu_pct, ffmpeg_mem_mb) = ff_pid
             .and_then(|p| self.sys.process(p))
-            .map(|p| (p.cpu_usage(), p.memory() as f64 / (1024.0 * 1024.0)))
+            .map(|p| {
+                (
+                    p.cpu_usage() / cpu_count,
+                    p.memory() as f64 / (1024.0 * 1024.0),
+                )
+            })
             .unwrap_or((0.0, 0.0));
 
         #[cfg(windows)]
@@ -89,7 +100,7 @@ impl TelemetryMonitor {
 struct GpuPdh {
     query: isize,
     c_3d: isize,
-    c_vcn: isize,
+    c_vcn: [isize; 3],
     c_vram: isize,
 }
 
@@ -106,15 +117,19 @@ impl GpuPdh {
                 return None;
             }
             let p_3d = wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
-            let p_vcn = wide(r"\GPU Engine(*engtype_Video Codec Engine)\Utilization Percentage");
+            let p_vcn_enc = wide(r"\GPU Engine(*engtype_VideoEncode)\Utilization Percentage");
+            let p_vcn_codec = wide(r"\GPU Engine(*engtype_VideoCodec)\Utilization Percentage");
+            let p_vcn_eng = wide(r"\GPU Engine(*engtype_Video Codec Engine)\Utilization Percentage");
             let p_vram = wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
 
             let mut c_3d: isize = 0;
-            let mut c_vcn: isize = 0;
+            let mut c_vcn = [0isize; 3];
             let mut c_vram: isize = 0;
 
             let ok1 = PdhAddEnglishCounterW(query, p_3d.as_ptr(), 0, &mut c_3d) == 0;
-            let ok2 = PdhAddEnglishCounterW(query, p_vcn.as_ptr(), 0, &mut c_vcn) == 0;
+            let ok2 = (PdhAddEnglishCounterW(query, p_vcn_enc.as_ptr(), 0, &mut c_vcn[0]) == 0)
+                | (PdhAddEnglishCounterW(query, p_vcn_codec.as_ptr(), 0, &mut c_vcn[1]) == 0)
+                | (PdhAddEnglishCounterW(query, p_vcn_eng.as_ptr(), 0, &mut c_vcn[2]) == 0);
             let ok3 = PdhAddEnglishCounterW(query, p_vram.as_ptr(), 0, &mut c_vram) == 0;
 
             if !ok1 && !ok2 && !ok3 {
@@ -140,7 +155,14 @@ impl GpuPdh {
                 return (0.0, 0.0, 0.0);
             }
             let g3d = sum_counter_array(self.c_3d).clamp(0.0, 100.0);
-            let vcn = sum_counter_array(self.c_vcn).clamp(0.0, 100.0);
+            let mut vcn = 0.0;
+            for &c in &self.c_vcn {
+                let vals = read_counter_values(c);
+                if !vals.is_empty() {
+                    vcn = vals.into_iter().sum::<f64>().clamp(0.0, 100.0);
+                    break;
+                }
+            }
             let vram_bytes = max_counter_array(self.c_vram);
             (g3d, vcn, vram_bytes / (1024.0 * 1024.0 * 1024.0))
         }
@@ -182,7 +204,7 @@ unsafe fn read_counter_values(counter: isize) -> Vec<f64> {
         return Vec::new();
     }
 
-    let mut buf = vec![0u8; buf_size as usize];
+    let mut buf = vec![0u64; (buf_size as usize).div_ceil(std::mem::size_of::<u64>())];
     let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
     let status2 = unsafe {
         PdhGetFormattedCounterArrayW(

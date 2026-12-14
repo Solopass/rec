@@ -46,6 +46,18 @@ pub enum RunMode {
     },
 }
 
+/// Create a `Command` for `ffmpeg` with `CREATE_NO_WINDOW` on Windows.
+pub fn ffmpeg_command() -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new("ffmpeg");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
 pub struct FfmpegProcess {
     child: Child,
     stats: Arc<Mutex<ProgressStats>>,
@@ -70,7 +82,7 @@ impl FfmpegProcess {
             "pipe:1".to_string(),
         ]);
 
-        let mut child = Command::new("ffmpeg")
+        let mut child = ffmpeg_command()
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -199,7 +211,7 @@ impl Drop for FfmpegProcess {
 #[allow(dead_code)]
 pub fn build_args(cfg: &Config, mode: &RunMode) -> Vec<String> {
     let pipe = if cfg.audio.enabled && cfg.audio.desktop_loopback {
-        Some(r"\\.\pipe\rec_wasapi_preview")
+        Some("tcp://127.0.0.1:<port>")
     } else {
         None
     };
@@ -248,17 +260,15 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
     }
 
     let mic_input = if has_loopback { "1:a" } else { "0:a" };
-    let mic_label = if has_mic && !mic_filters.is_empty() {
+    let (mic_filter_in, mic_map) = if has_mic && !mic_filters.is_empty() {
         filter_parts.push(format!("[{mic_input}]{}[mic]", mic_filters.join(",")));
-        "[mic]"
-    } else if has_loopback {
-        "[1:a]"
+        ("[mic]".to_string(), "[mic]")
     } else {
-        "[0:a]"
+        (format!("[{mic_input}]"), mic_input)
     };
 
     if has_loopback && has_mic && !separate {
-        filter_parts.push(format!("[0:a]{mic_label}amix=inputs=2:duration=longest[a]"));
+        filter_parts.push(format!("[0:a]{mic_filter_in}amix=inputs=2:duration=longest[a]"));
     }
 
     args.push("-filter_complex".into());
@@ -267,7 +277,7 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
     args.push("-map".into());
     args.push("[v]".into());
     if separate {
-        args.extend(["-map".into(), "0:a".into(), "-map".into(), mic_label.into()]);
+        args.extend(["-map".into(), "0:a".into(), "-map".into(), mic_map.into()]);
     } else if has_loopback && has_mic {
         args.extend(["-map".into(), "[a]".into()]);
     } else if has_mic && !mic_filters.is_empty() {
@@ -292,7 +302,7 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
             wrap_count,
         } => {
             // Use shorter GOP aligned with segment duration so segment cuts stay accurate.
-            let replay_gop = (cfg.capture.framerate * (*segment_seconds).min(2)).max(60);
+            let replay_gop = (cfg.capture.framerate * (*segment_seconds).min(2)).max(1);
             append_video_args(&mut args, &cfg.video, replay_gop);
             if has_audio {
                 append_audio_args(&mut args, &cfg.audio.bitrate, None);
@@ -325,12 +335,6 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
             }
 
             args.extend([
-                "-reconnect".into(),
-                "1".into(),
-                "-reconnect_streamed".into(),
-                "1".into(),
-                "-reconnect_delay_max".into(),
-                "5".into(),
                 "-f".into(),
                 "flv".into(),
                 rtmp_target.clone(),
@@ -374,7 +378,7 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
 }
 
 fn escape_filter_val(val: &str) -> String {
-    val.replace('\\', "\\\\").replace('\'', "\\'")
+    val.replace('\\', "\\\\").replace('\'', r"'\''")
 }
 
 fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
@@ -382,14 +386,19 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
     args.extend(["-rc".into(), v.rate_control.clone()]);
 
     if v.rate_control.eq_ignore_ascii_case("cqp") {
+        let (qp_i, qp_p) = if v.codec == "av1_amf" {
+            (v.qp_i.min(255), v.qp_p.min(255))
+        } else {
+            (v.qp_i.min(51), v.qp_p.min(51))
+        };
         args.extend([
             "-qp_i".into(),
-            v.qp_i.to_string(),
+            qp_i.to_string(),
             "-qp_p".into(),
-            v.qp_p.to_string(),
+            qp_p.to_string(),
         ]);
         if v.codec == "av1_amf" {
-            args.extend(["-qp_b".into(), v.qp_b.to_string()]);
+            args.extend(["-qp_b".into(), v.qp_b.min(255).to_string()]);
         }
     } else {
         args.extend([
@@ -439,7 +448,7 @@ fn append_audio_args(args: &mut Vec<String>, bitrate: &str, sample_rate: Option<
 
 /// List DirectShow audio input device names discovered by ffmpeg.
 pub fn list_dshow_audio_devices() -> Vec<String> {
-    let Ok(output) = Command::new("ffmpeg")
+    let Ok(output) = ffmpeg_command()
         .args(["-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"])
         .output()
     else {
@@ -511,7 +520,7 @@ pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, St
         format!("{base},hwdownload,format=bgra,format=rgb24[v]")
     };
 
-    let output = Command::new("ffmpeg")
+    let output = ffmpeg_command()
         .args([
             "-y",
             "-hide_banner",
@@ -537,7 +546,7 @@ pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, St
 
 /// Print DirectShow devices discovered by ffmpeg.
 pub fn print_dshow_devices() -> io::Result<()> {
-    let output = Command::new("ffmpeg")
+    let output = ffmpeg_command()
         .args(["-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -617,5 +626,41 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("[1:a]afftdn=nf=-25,volume=3.0dB[mic]"));
         assert!(joined.contains("-map [v] -map 0:a -map [mic]"));
+    }
+
+    #[test]
+    fn separate_tracks_without_mic_filters_maps_raw_stream() {
+        let mut cfg = Config::default();
+        cfg.audio.enabled = true;
+        cfg.audio.desktop_loopback = true;
+        cfg.audio.separate_tracks = true;
+        cfg.audio.device = "USB Mic".into();
+        cfg.audio.mic_denoise = false;
+        cfg.audio.mic_gain_db = 0.0;
+        let args = build_args_with_pipe(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("recordings/dual_raw.mkv"),
+            },
+            Some("tcp://127.0.0.1:9999"),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("-map [v] -map 0:a -map 1:a"));
+        assert!(!joined.contains("-map [1:a]"));
+    }
+
+    #[test]
+    fn escapes_single_quote_in_window_title() {
+        let mut cfg = Config::default();
+        cfg.capture.mode = "window".into();
+        cfg.capture.window_title = "Baldur's Gate 3".into();
+        let args = build_args(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("recordings/bg3.mkv"),
+            },
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains(r"window_title='Baldur'\''s Gate 3'"));
     }
 }

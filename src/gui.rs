@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub fn run_gui(config_path: PathBuf, force_minimized: bool) -> Result<(), String
     eframe::run_native(
         "rec — AMD RX 9070 XT Recorder",
         options,
-        Box::new(move |_cc| Ok(Box::new(RecApp::new(config_path, cfg)))),
+        Box::new(move |cc| Ok(Box::new(RecApp::new(config_path, cfg, cc.egui_ctx.clone())))),
     )
     .map_err(|e| format!("GUI error: {e}"))
 }
@@ -64,6 +65,8 @@ struct RecApp {
     proc: Option<FfmpegProcess>,
     active_output: Option<PathBuf>,
     hotkeys: Option<HotkeyListener>,
+    active_hotkeys: (String, String, String),
+    wakeup: Arc<dyn Fn() + Send + Sync>,
     tray: Option<TrayHandle>,
     force_exit: bool,
     telemetry: TelemetryMonitor,
@@ -78,14 +81,21 @@ struct RecApp {
 }
 
 impl RecApp {
-    fn new(config_path: PathBuf, cfg: Config) -> Self {
-        let hotkeys = HotkeyListener::start(
+    fn new(config_path: PathBuf, cfg: Config, ctx: egui::Context) -> Self {
+        let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let hotkeys = HotkeyListener::start_with_wakeup(
             &cfg.hotkeys.start_stop,
             &cfg.hotkeys.save_clip,
             &cfg.hotkeys.screenshot,
+            Some(Arc::clone(&wakeup)),
         )
         .ok();
-        let tray = TrayHandle::start().ok();
+        let active_hotkeys = (
+            cfg.hotkeys.start_stop.clone(),
+            cfg.hotkeys.save_clip.clone(),
+            cfg.hotkeys.screenshot.clone(),
+        );
+        let tray = TrayHandle::start_with_wakeup(Some(Arc::clone(&wakeup))).ok();
         let mut logs = VecDeque::with_capacity(40);
         if hotkeys.is_some() {
             logs.push_back(format!(
@@ -105,6 +115,8 @@ impl RecApp {
             proc: None,
             active_output: None,
             hotkeys,
+            active_hotkeys,
+            wakeup,
             tray,
             force_exit: false,
             telemetry: TelemetryMonitor::new(),
@@ -119,6 +131,35 @@ impl RecApp {
         };
         app.refresh_library();
         app
+    }
+
+    fn reload_hotkeys_if_changed(&mut self) {
+        let desired = (
+            self.cfg.hotkeys.start_stop.clone(),
+            self.cfg.hotkeys.save_clip.clone(),
+            self.cfg.hotkeys.screenshot.clone(),
+        );
+        if desired == self.active_hotkeys && self.hotkeys.is_some() {
+            return;
+        }
+        // Drop old listener first so Win32 hotkeys are unregistered before re-registering.
+        self.hotkeys = None;
+        match HotkeyListener::start_with_wakeup(
+            &desired.0,
+            &desired.1,
+            &desired.2,
+            Some(Arc::clone(&self.wakeup)),
+        ) {
+            Ok(hk) => {
+                self.hotkeys = Some(hk);
+                self.active_hotkeys = desired;
+                self.log("Updated global hotkeys");
+            }
+            Err(e) => {
+                self.log(format!("Hotkey registration failed: {e}"));
+                self.status_banner = format!("Hotkey error: {e}");
+            }
+        }
     }
 
     fn log(&mut self, msg: impl Into<String>) {
@@ -146,7 +187,13 @@ impl RecApp {
             self.log(format!("Error creating {}: {e}", dir.display()));
             return;
         }
-        let out = dir.join(format!("{}.mkv", Local::now().format("%Y-%m-%d_%H-%M-%S")));
+        let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
+        let mut out = dir.join(format!("{stamp}.mkv"));
+        let mut suffix = 1u32;
+        while out.exists() {
+            out = dir.join(format!("{stamp}_{suffix}.mkv"));
+            suffix += 1;
+        }
         match FfmpegProcess::spawn(
             &self.cfg,
             RunMode::Record {
@@ -176,6 +223,7 @@ impl RecApp {
             self.log(format!("Error creating {}: {e}", replay_dir.display()));
             return;
         }
+        replay::clear_segments(&replay_dir);
         let wrap = replay::compute_wrap_count(
             self.cfg.output.replay_buffer_seconds,
             self.cfg.output.replay_segment_seconds,
@@ -208,7 +256,11 @@ impl RecApp {
             self.log("Stream key is empty — set it in Settings");
             return;
         }
-        let target = format!("{}{}", self.cfg.stream.rtmp_url, self.cfg.stream.key.trim());
+        let target = format!(
+            "{}/{}",
+            self.cfg.stream.rtmp_url.trim_end_matches('/'),
+            self.cfg.stream.key.trim()
+        );
         match FfmpegProcess::spawn(&self.cfg, RunMode::Stream { rtmp_target: target }) {
             Ok(p) => {
                 tray::play_cue(self.cfg.output.audio_cues, CueKind::Start);
@@ -583,6 +635,7 @@ impl RecApp {
                     Ok(()) => {
                         self.status_banner = format!("Saved {}", self.config_path.display());
                         self.log(self.status_banner.clone());
+                        self.reload_hotkeys_if_changed();
                     }
                     Err(e) => self.status_banner = format!("Error: {e}"),
                 }
@@ -592,6 +645,7 @@ impl RecApp {
                     Ok(c) => {
                         self.cfg = c;
                         self.status_banner = "Reloaded config".into();
+                        self.reload_hotkeys_if_changed();
                     }
                     Err(e) => self.status_banner = format!("Error: {e}"),
                 }
@@ -711,11 +765,16 @@ impl RecApp {
                         });
                     ui.end_row();
 
+                    let qp_max = if self.cfg.video.codec == "av1_amf" {
+                        255
+                    } else {
+                        51
+                    };
                     ui.label("QP (I / P / B):");
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.cfg.video.qp_i).range(0..=255));
-                        ui.add(egui::DragValue::new(&mut self.cfg.video.qp_p).range(0..=255));
-                        ui.add(egui::DragValue::new(&mut self.cfg.video.qp_b).range(0..=255));
+                        ui.add(egui::DragValue::new(&mut self.cfg.video.qp_i).range(0..=qp_max));
+                        ui.add(egui::DragValue::new(&mut self.cfg.video.qp_p).range(0..=qp_max));
+                        ui.add(egui::DragValue::new(&mut self.cfg.video.qp_b).range(0..=qp_max));
                     });
                     ui.end_row();
 
@@ -892,10 +951,7 @@ fn collect_media_dir(dir: &Path, kind: &'static str, out: &mut Vec<MediaFile>) {
 }
 
 fn open_in_shell(path: &Path) {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .spawn();
+    let _ = Command::new("explorer.exe").arg(path).spawn();
 }
 
 fn truncate(s: &str, max: usize) -> String {

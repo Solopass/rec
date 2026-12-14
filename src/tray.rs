@@ -1,5 +1,8 @@
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
+
+pub type Wakeup = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CueKind {
@@ -48,7 +51,7 @@ pub struct TrayHandle {
 
 #[cfg(windows)]
 impl TrayHandle {
-    pub fn start() -> Result<Self, String> {
+    pub fn start_with_wakeup(wakeup: Option<Wakeup>) -> Result<Self, String> {
         use std::sync::mpsc::channel;
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
         use windows_sys::Win32::UI::Shell::{
@@ -57,10 +60,10 @@ impl TrayHandle {
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
-            LoadIconW, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-            TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP,
-            WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+            DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IsWindow,
+            LoadIconW, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+            SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage,
+            WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
         };
 
         const WM_TRAY: u32 = WM_APP + 1;
@@ -87,8 +90,12 @@ impl TrayHandle {
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                         ) as *const mpsc::Sender<TrayEvent>;
                         if !tx_ptr.is_null() {
+                            let state = &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
                             if ev == WM_LBUTTONUP {
-                                let _ = (*tx_ptr).send(TrayEvent::ShowWindow);
+                                let _ = state.0.send(TrayEvent::ShowWindow);
+                                if let Some(w) = &state.1 {
+                                    w();
+                                }
                             } else if ev == WM_RBUTTONUP {
                                 let menu = CreatePopupMenu();
                                 let show_txt: Vec<u16> = "Show rec\0".encode_utf16().collect();
@@ -107,6 +114,7 @@ impl TrayHandle {
                                     hwnd,
                                     std::ptr::null(),
                                 );
+                                PostMessageW(hwnd, WM_NULL, 0, 0);
                                 DestroyMenu(menu);
                             }
                         }
@@ -118,12 +126,19 @@ impl TrayHandle {
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                         ) as *const mpsc::Sender<TrayEvent>;
                         if !tx_ptr.is_null() {
+                            let state = &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
                             match wparam & 0xFFFF {
                                 CMD_SHOW => {
-                                    let _ = (*tx_ptr).send(TrayEvent::ShowWindow);
+                                    let _ = state.0.send(TrayEvent::ShowWindow);
+                                    if let Some(w) = &state.1 {
+                                        w();
+                                    }
                                 }
                                 CMD_EXIT => {
-                                    let _ = (*tx_ptr).send(TrayEvent::Exit);
+                                    let _ = state.0.send(TrayEvent::Exit);
+                                    if let Some(w) = &state.1 {
+                                        w();
+                                    }
                                 }
                                 _ => {}
                             }
@@ -171,7 +186,7 @@ impl TrayHandle {
                 return;
             }
 
-            let tx_box = Box::new(tx);
+            let tx_box = Box::new((tx, wakeup));
             let tx_raw = Box::into_raw(tx_box);
             windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                 hwnd,
@@ -186,9 +201,7 @@ impl TrayHandle {
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
-            let tip: Vec<u16> = "rec — AMD RX 9070 XT Recorder\0".encode_utf16().collect();
-            let copy_len = tip.len().min(nid.szTip.len());
-            nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+            copy_utf16_z(&mut nid.szTip, "rec — AMD RX 9070 XT Recorder");
             Shell_NotifyIconW(NIM_ADD, &nid);
 
             let _ = hwnd_tx.send(Ok(hwnd as isize));
@@ -200,7 +213,9 @@ impl TrayHandle {
             }
 
             Shell_NotifyIconW(NIM_DELETE, &nid);
-            DestroyWindow(hwnd);
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd);
+            }
             drop(Box::from_raw(tx_raw));
         });
 
@@ -231,16 +246,26 @@ impl TrayHandle {
             nid.uFlags = NIF_INFO;
             nid.dwInfoFlags = NIIF_INFO;
 
-            let t_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-            let b_wide: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
-            let t_len = t_wide.len().min(nid.szInfoTitle.len());
-            let b_len = b_wide.len().min(nid.szInfo.len());
-            nid.szInfoTitle[..t_len].copy_from_slice(&t_wide[..t_len]);
-            nid.szInfo[..b_len].copy_from_slice(&b_wide[..b_len]);
+            copy_utf16_z(&mut nid.szInfoTitle, title);
+            copy_utf16_z(&mut nid.szInfo, body);
 
             Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
+}
+
+#[cfg(windows)]
+fn copy_utf16_z<const N: usize>(dst: &mut [u16; N], s: &str) {
+    if N == 0 {
+        return;
+    }
+    let max_chars = N - 1;
+    let mut len = 0;
+    for unit in s.encode_utf16().take(max_chars) {
+        dst[len] = unit;
+        len += 1;
+    }
+    dst[len] = 0;
 }
 
 #[cfg(windows)]
@@ -258,7 +283,7 @@ impl Drop for TrayHandle {
 
 #[cfg(not(windows))]
 impl TrayHandle {
-    pub fn start() -> Result<Self, String> {
+    pub fn start_with_wakeup(_wakeup: Option<Wakeup>) -> Result<Self, String> {
         let (_tx, rx) = mpsc::channel();
         Ok(Self { rx, handle: None })
     }
