@@ -99,6 +99,72 @@ pub fn list_visible_windows() -> Vec<WindowEntry> {
     Vec::new()
 }
 
+/// Return a sanitized lowercase executable stem for the current foreground window,
+/// ignoring `rec` and `explorer`.
+#[cfg(windows)]
+pub fn foreground_app_slug() -> Option<String> {
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return None;
+        }
+        let mut path_buf = vec![0u16; 512];
+        let mut size = path_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut size);
+        CloseHandle(proc_handle);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+        let stem = Path::new(&full)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        sanitize_app_slug(stem)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_app_slug() -> Option<String> {
+    None
+}
+
+fn sanitize_app_slug(stem: &str) -> Option<String> {
+    let lower = stem.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "rec" || lower == "explorer" {
+        return None;
+    }
+    let clean: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

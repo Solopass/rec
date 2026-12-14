@@ -9,6 +9,7 @@ pub enum HotkeyEvent {
     StartStop,
     SaveClip,
     Screenshot,
+    Bookmark,
 }
 
 pub struct HotkeyListener {
@@ -85,14 +86,20 @@ fn parse_vk(key: &str) -> Result<u32, String> {
 
 #[cfg(windows)]
 impl HotkeyListener {
-    pub fn start(start_stop: &str, save_clip: &str, screenshot: &str) -> Result<Self, String> {
-        Self::start_with_wakeup(start_stop, save_clip, screenshot, None)
+    pub fn start(
+        start_stop: &str,
+        save_clip: &str,
+        screenshot: &str,
+        bookmark: &str,
+    ) -> Result<Self, String> {
+        Self::start_with_wakeup(start_stop, save_clip, screenshot, bookmark, None)
     }
 
     pub fn start_with_wakeup(
         start_stop: &str,
         save_clip: &str,
         screenshot: &str,
+        bookmark: &str,
         wakeup: Option<Wakeup>,
     ) -> Result<Self, String> {
         use std::sync::mpsc::channel;
@@ -109,6 +116,11 @@ impl HotkeyListener {
         } else {
             Some(parse_hotkey(screenshot)?)
         };
+        let hk4 = if bookmark.trim().is_empty() {
+            None
+        } else {
+            Some(parse_hotkey(bookmark)?)
+        };
         let (tx, rx) = mpsc::channel();
         let (tid_tx, tid_rx) = channel::<Result<u32, String>>();
 
@@ -120,7 +132,11 @@ impl HotkeyListener {
                 Some((m3, k3)) => RegisterHotKey(std::ptr::null_mut(), 3, m3, k3) != 0,
                 None => true,
             };
-            if !ok1 || !ok2 || !ok3 {
+            let ok4 = match hk4 {
+                Some((m4, k4)) => RegisterHotKey(std::ptr::null_mut(), 4, m4, k4) != 0,
+                None => true,
+            };
+            if !ok1 || !ok2 || !ok3 || !ok4 {
                 if ok1 {
                     UnregisterHotKey(std::ptr::null_mut(), 1);
                 }
@@ -130,7 +146,12 @@ impl HotkeyListener {
                 if ok3 && hk3.is_some() {
                     UnregisterHotKey(std::ptr::null_mut(), 3);
                 }
-                let _ = tid_tx.send(Err("failed to register global hotkey (already in use?)".into()));
+                if ok4 && hk4.is_some() {
+                    UnregisterHotKey(std::ptr::null_mut(), 4);
+                }
+                let _ = tid_tx.send(Err(
+                    "failed to register global hotkey (already in use?)".into()
+                ));
                 return;
             }
             let mut msg: MSG = std::mem::zeroed();
@@ -144,6 +165,7 @@ impl HotkeyListener {
                         1 => Some(HotkeyEvent::StartStop),
                         2 => Some(HotkeyEvent::SaveClip),
                         3 => Some(HotkeyEvent::Screenshot),
+                        4 => Some(HotkeyEvent::Bookmark),
                         _ => None,
                     };
                     if let Some(ev) = ev {
@@ -161,6 +183,9 @@ impl HotkeyListener {
             UnregisterHotKey(std::ptr::null_mut(), 2);
             if hk3.is_some() {
                 UnregisterHotKey(std::ptr::null_mut(), 3);
+            }
+            if hk4.is_some() {
+                UnregisterHotKey(std::ptr::null_mut(), 4);
             }
         });
 
@@ -191,14 +216,20 @@ impl Drop for HotkeyListener {
 
 #[cfg(not(windows))]
 impl HotkeyListener {
-    pub fn start(_start_stop: &str, _save_clip: &str, _screenshot: &str) -> Result<Self, String> {
-        Self::start_with_wakeup(_start_stop, _save_clip, _screenshot, None)
+    pub fn start(
+        _start_stop: &str,
+        _save_clip: &str,
+        _screenshot: &str,
+        _bookmark: &str,
+    ) -> Result<Self, String> {
+        Self::start_with_wakeup(_start_stop, _save_clip, _screenshot, _bookmark, None)
     }
 
     pub fn start_with_wakeup(
         _start_stop: &str,
         _save_clip: &str,
         _screenshot: &str,
+        _bookmark: &str,
         _wakeup: Option<Wakeup>,
     ) -> Result<Self, String> {
         let (_tx, rx) = mpsc::channel();

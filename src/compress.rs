@@ -55,10 +55,7 @@ pub fn compress_to_target_mb(input: &Path, target_mb: f64) -> Result<PathBuf, St
     let video_kbps = (total_kbps - audio_kbps as f64).max(200.0) as u32;
     let max_kbps = (video_kbps as f64 * 1.25) as u32;
 
-    let stem = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     let out_path = parent.join(format!("{stem}_{}mb.mp4", target_mb as u32));
 
@@ -92,6 +89,48 @@ pub fn compress_to_target_mb(input: &Path, target_mb: f64) -> Result<PathBuf, St
     if !out.status.success() {
         return Err(format!(
             "compress failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out_path)
+}
+
+/// Losslessly trim `input` between `start_s` and `end_s` using stream copy.
+pub fn trim_clip(input: &Path, start_s: f64, end_s: f64) -> Result<PathBuf, String> {
+    if start_s < 0.0 || end_s <= start_s {
+        return Err("invalid trim range (end must be greater than start)".into());
+    }
+    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = input.extension().and_then(|s| s.to_str()).unwrap_or("mkv");
+    let parent = input.parent().unwrap_or_else(|| Path::new("."));
+    let mut out_path = parent.join(format!("{stem}_trim.{ext}"));
+    let mut suffix = 1u32;
+    while out_path.exists() {
+        out_path = parent.join(format!("{stem}_trim_{suffix}.{ext}"));
+        suffix += 1;
+    }
+
+    let out = ffmpeg_cmd("ffmpeg")
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{start_s:.3}"),
+            "-to",
+            &format!("{end_s:.3}"),
+            "-i",
+        ])
+        .arg(input)
+        .args(["-c", "copy"])
+        .arg(&out_path)
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg trim: {e}"))?;
+
+    if !out.status.success() {
+        return Err(format!(
+            "trim failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }

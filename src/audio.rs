@@ -1,18 +1,27 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub struct LoopbackPipe {
     pub input_url: String,
+    peak_bits: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LoopbackPipe {
+    pub fn peak_db(&self) -> f32 {
+        let amp = f32::from_bits(self.peak_bits.load(Ordering::Relaxed));
+        if amp <= 1e-3 {
+            -60.0
+        } else {
+            (20.0 * amp.log10()).clamp(-60.0, 0.0)
+        }
+    }
     /// Start a loopback-only TCP audio stream + WASAPI loopback thread that
     /// sends 48 kHz stereo f32le PCM to FFmpeg.
     #[cfg(windows)]
@@ -27,6 +36,8 @@ impl LoopbackPipe {
             .map_err(|e| format!("set_nonblocking failed: {e}"))?;
 
         let input_url = format!("tcp://127.0.0.1:{}", addr.port());
+        let peak_bits = Arc::new(AtomicU32::new(0.0f32.to_bits()));
+        let peak_ref = Arc::clone(&peak_bits);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_ref = Arc::clone(&stop);
 
@@ -49,13 +60,14 @@ impl LoopbackPipe {
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_nodelay(true);
-            if let Err(e) = stream_loopback_to_writer(&mut stream, &stop_ref) {
+            if let Err(e) = stream_loopback_to_writer(&mut stream, &stop_ref, &peak_ref) {
                 eprintln!("wasapi loopback ended: {e}");
             }
         });
 
         Ok(Self {
             input_url,
+            peak_bits,
             stop,
             handle: Some(handle),
         })
@@ -64,6 +76,12 @@ impl LoopbackPipe {
     #[cfg(not(windows))]
     pub fn start() -> Result<Self, String> {
         Err("WASAPI loopback is only supported on Windows".into())
+    }
+
+    #[cfg(not(windows))]
+    #[allow(dead_code)]
+    pub fn peak_db(&self) -> f32 {
+        -60.0
     }
 }
 
@@ -77,7 +95,11 @@ impl Drop for LoopbackPipe {
 }
 
 #[cfg(windows)]
-fn stream_loopback_to_writer<W: Write>(writer: &mut W, stop: &AtomicBool) -> Result<(), String> {
+fn stream_loopback_to_writer<W: Write>(
+    writer: &mut W,
+    stop: &AtomicBool,
+    peak_bits: &AtomicU32,
+) -> Result<(), String> {
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
     let _ = wasapi::initialize_mta();
@@ -121,6 +143,14 @@ fn stream_loopback_to_writer<W: Write>(writer: &mut W, stop: &AtomicBool) -> Res
 
         if !queue.is_empty() {
             let chunk: Vec<u8> = queue.drain(..).collect();
+            let mut max_amp: f32 = 0.0;
+            for frame in chunk.chunks_exact(4) {
+                let s = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]).abs();
+                if s > max_amp {
+                    max_amp = s;
+                }
+            }
+            peak_bits.store(max_amp.to_bits(), Ordering::Relaxed);
             if !write_chunk(writer, &chunk, stop) {
                 break;
             }
@@ -128,6 +158,7 @@ fn stream_loopback_to_writer<W: Write>(writer: &mut W, stop: &AtomicBool) -> Res
         } else {
             let elapsed_ms = last_write.elapsed().as_millis().min(200) as usize;
             if elapsed_ms >= 10 {
+                peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                 let silence = vec![0u8; elapsed_ms * 48 * bytes_per_frame];
                 if !write_chunk(writer, &silence, stop) {
                     break;

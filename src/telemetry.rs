@@ -94,6 +94,22 @@ impl TelemetryMonitor {
             gpu_vram_gb,
         }
     }
+
+    /// Return true if any executable name in `exes` is currently running.
+    pub fn any_process_running(&mut self, exes: &[String]) -> bool {
+        if exes.is_empty() {
+            return false;
+        }
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        self.sys.processes().values().any(|proc_| {
+            let name = proc_.name().to_string_lossy();
+            exes.iter().any(|w| w.eq_ignore_ascii_case(&name))
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -119,7 +135,8 @@ impl GpuPdh {
             let p_3d = wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
             let p_vcn_enc = wide(r"\GPU Engine(*engtype_VideoEncode)\Utilization Percentage");
             let p_vcn_codec = wide(r"\GPU Engine(*engtype_VideoCodec)\Utilization Percentage");
-            let p_vcn_eng = wide(r"\GPU Engine(*engtype_Video Codec Engine)\Utilization Percentage");
+            let p_vcn_eng =
+                wide(r"\GPU Engine(*engtype_Video Codec Engine)\Utilization Percentage");
             let p_vram = wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
 
             let mut c_3d: isize = 0;
@@ -207,13 +224,7 @@ unsafe fn read_counter_values(counter: isize) -> Vec<f64> {
     let mut buf = vec![0u64; (buf_size as usize).div_ceil(std::mem::size_of::<u64>())];
     let ptr = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
     let status2 = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buf_size,
-            &mut item_count,
-            ptr,
-        )
+        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut buf_size, &mut item_count, ptr)
     };
     if status2 != 0 {
         return Vec::new();

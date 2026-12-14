@@ -8,17 +8,16 @@ impl SingleInstance {
     /// Acquire a named mutex. Returns `Ok(None)` if another instance is already running
     /// (and signals its tray window to show itself).
     pub fn acquire(mutex_name: &str, tray_class: &str) -> Result<Option<Self>, String> {
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError,
-        };
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            FindWindowW, PostMessageW, WM_APP,
-        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
 
         const WM_SHOW_EXISTING: u32 = WM_APP + 2;
 
-        let wide_mutex: Vec<u16> = mutex_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_mutex: Vec<u16> = mutex_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         unsafe {
             let handle = CreateMutexW(std::ptr::null(), 0, wide_mutex.as_ptr());
             if handle.is_null() {
@@ -58,4 +57,68 @@ impl SingleInstance {
     pub fn acquire(_mutex_name: &str, _tray_class: &str) -> Result<Option<Self>, String> {
         Ok(Some(Self))
     }
+}
+
+/// Register or remove `rec` in HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
+#[cfg(windows)]
+pub fn set_run_at_startup(enabled: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+        RegSetValueExW,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "rec\0".encode_utf16().collect();
+
+    unsafe {
+        let mut hkey = std::ptr::null_mut();
+        let status = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if status != 0 {
+            return Err(format!("RegOpenKeyExW failed (win32 {status})"));
+        }
+
+        let res = if enabled {
+            let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+            let cmd = format!("\"{}\" gui --minimized", exe.display());
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let byte_len = (wide.len() * 2) as u32;
+            let st = RegSetValueExW(
+                hkey,
+                value_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide.as_ptr() as *const u8,
+                byte_len,
+            );
+            if st != 0 {
+                Err(format!("RegSetValueExW failed (win32 {st})"))
+            } else {
+                Ok(())
+            }
+        } else {
+            let st = RegDeleteValueW(hkey, value_name.as_ptr());
+            // ERROR_FILE_NOT_FOUND (2) is fine when already absent.
+            if st != 0 && st != 2 {
+                Err(format!("RegDeleteValueW failed (win32 {st})"))
+            } else {
+                Ok(())
+            }
+        };
+
+        RegCloseKey(hkey);
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_run_at_startup(_enabled: bool) -> Result<(), String> {
+    Err("Run at startup is only supported on Windows".into())
 }

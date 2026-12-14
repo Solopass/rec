@@ -77,11 +77,14 @@ impl FfmpegProcess {
         let pipe_path = loopback.as_ref().map(|p| p.input_url.as_str());
         let mut args = build_args_with_pipe(cfg, &mode, pipe_path);
         // Emit machine-readable progress to stdout while keeping stderr quiet unless it errors.
-        args.splice(2..2, [
-            "-nostats".to_string(),
-            "-progress".to_string(),
-            "pipe:1".to_string(),
-        ]);
+        args.splice(
+            2..2,
+            [
+                "-nostats".to_string(),
+                "-progress".to_string(),
+                "pipe:1".to_string(),
+            ],
+        );
 
         let mut child = ffmpeg_command()
             .args(&args)
@@ -162,6 +165,10 @@ impl FfmpegProcess {
         self.child.id()
     }
 
+    pub fn audio_peak_db(&self) -> Option<f32> {
+        self._loopback.as_ref().map(|p| p.peak_db())
+    }
+
     pub fn stats(&self) -> ProgressStats {
         self.stats.lock().map(|g| g.clone()).unwrap_or_default()
     }
@@ -234,7 +241,11 @@ pub fn build_args(cfg: &Config, mode: &RunMode) -> Vec<String> {
     build_args_with_pipe(cfg, mode, pipe)
 }
 
-pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<&str>) -> Vec<String> {
+pub fn build_args_with_pipe(
+    cfg: &Config,
+    mode: &RunMode,
+    loopback_pipe: Option<&str>,
+) -> Vec<String> {
     let mut args = vec!["-y".to_string(), "-hide_banner".to_string()];
 
     let filter = build_capture_filter(&cfg.capture);
@@ -284,7 +295,14 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
     };
 
     if has_loopback && has_mic && !separate {
-        filter_parts.push(format!("[0:a]{mic_filter_in}amix=inputs=2:duration=longest[a]"));
+        let limiter = if cfg.audio.mix_limiter {
+            ",alimiter=limit=0.95:level=false"
+        } else {
+            ""
+        };
+        filter_parts.push(format!(
+            "[0:a]{mic_filter_in}amix=inputs=2:duration=longest{limiter}[a]"
+        ));
     }
 
     args.push("-filter_complex".into());
@@ -307,6 +325,14 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
             append_video_args(&mut args, &cfg.video, cfg.video.gop);
             if has_audio {
                 append_audio_args(&mut args, &cfg.audio.bitrate, None);
+                if separate {
+                    args.extend([
+                        "-metadata:s:a:0".into(),
+                        "title=Desktop".into(),
+                        "-metadata:s:a:1".into(),
+                        "title=Mic".into(),
+                    ]);
+                }
             }
             args.push("-f".into());
             args.push("matroska".into());
@@ -322,6 +348,14 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
             append_video_args(&mut args, &cfg.video, replay_gop);
             if has_audio {
                 append_audio_args(&mut args, &cfg.audio.bitrate, None);
+                if separate {
+                    args.extend([
+                        "-metadata:s:a:0".into(),
+                        "title=Desktop".into(),
+                        "-metadata:s:a:1".into(),
+                        "title=Mic".into(),
+                    ]);
+                }
             }
             args.extend([
                 "-f".into(),
@@ -350,11 +384,7 @@ pub fn build_args_with_pipe(cfg: &Config, mode: &RunMode, loopback_pipe: Option<
                 append_audio_args(&mut args, &cfg.stream.audio_bitrate, Some(48000));
             }
 
-            args.extend([
-                "-f".into(),
-                "flv".into(),
-                rtmp_target.clone(),
-            ]);
+            args.extend(["-f".into(), "flv".into(), rtmp_target.clone()]);
         }
     }
 
@@ -370,7 +400,10 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
             "height=-8".to_string(),
         ];
         if !cap.window_exe.trim().is_empty() {
-            opts.push(format!("window_exe='{}'", escape_filter_val(cap.window_exe.trim())));
+            opts.push(format!(
+                "window_exe='{}'",
+                escape_filter_val(cap.window_exe.trim())
+            ));
         }
         if !cap.window_title.trim().is_empty() {
             opts.push(format!(
@@ -387,7 +420,9 @@ fn build_capture_filter(cap: &CaptureConfig) -> String {
     };
 
     if cap.hdr_tonemap {
-        format!("{base},hwdownload,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12")
+        format!(
+            "{base},hwdownload,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12"
+        )
     } else {
         base
     }
@@ -466,7 +501,15 @@ fn append_audio_args(args: &mut Vec<String>, bitrate: &str, sample_rate: Option<
 /// List DirectShow audio input device names discovered by ffmpeg.
 pub fn list_dshow_audio_devices() -> Vec<String> {
     let Ok(output) = ffmpeg_command()
-        .args(["-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"])
+        .args([
+            "-hide_banner",
+            "-f",
+            "dshow",
+            "-list_devices",
+            "true",
+            "-i",
+            "dummy",
+        ])
         .output()
     else {
         return Vec::new();
@@ -509,8 +552,7 @@ pub fn format_command_preview(cfg: &Config) -> String {
 /// Capture a single PNG screenshot using the configured capture source.
 pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, String> {
     let dir = std::path::Path::new(&cfg.output.screenshot_dir);
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let out_path = out.unwrap_or_else(|| {
         let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
         dir.join(format!("shot_{stamp}.png"))
@@ -564,11 +606,20 @@ pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, St
 /// Print DirectShow devices discovered by ffmpeg.
 pub fn print_dshow_devices() -> io::Result<()> {
     let output = ffmpeg_command()
-        .args(["-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"])
+        .args([
+            "-hide_banner",
+            "-f",
+            "dshow",
+            "-list_devices",
+            "true",
+            "-i",
+            "dummy",
+        ])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     for line in stderr.lines() {
-        if line.contains("(audio)") || line.contains("(video)") || line.contains("Alternative name") {
+        if line.contains("(audio)") || line.contains("(video)") || line.contains("Alternative name")
+        {
             println!("{line}");
         }
     }
@@ -589,7 +640,9 @@ mod tests {
             },
         );
         let joined = args.join(" ");
-        assert!(joined.contains("vsrc_amf=monitor_index=0:framerate=60:capture_mode=keep_framerate[v]"));
+        assert!(
+            joined.contains("vsrc_amf=monitor_index=0:framerate=60:capture_mode=keep_framerate[v]")
+        );
         assert!(joined.contains("-c:v av1_amf -rc cqp -qp_i 90 -qp_p 100 -qp_b 110"));
         assert!(joined.contains("-f matroska recordings/test.mkv"));
         assert!(!joined.contains("-preencode"));
@@ -664,6 +717,28 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.contains("-map [v] -map 0:a -map 1:a"));
         assert!(!joined.contains("-map [1:a]"));
+        assert!(joined.contains("-metadata:s:a:0 title=Desktop -metadata:s:a:1 title=Mic"));
+    }
+
+    #[test]
+    fn mixed_audio_includes_limiter_when_enabled() {
+        let mut cfg = Config::default();
+        cfg.audio.enabled = true;
+        cfg.audio.desktop_loopback = true;
+        cfg.audio.separate_tracks = false;
+        cfg.audio.mix_limiter = true;
+        cfg.audio.device = "USB Mic".into();
+        let args = build_args_with_pipe(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("recordings/mixed.mkv"),
+            },
+            Some("tcp://127.0.0.1:9999"),
+        );
+        let joined = args.join(" ");
+        assert!(
+            joined.contains("amix=inputs=2:duration=longest,alimiter=limit=0.95:level=false[a]")
+        );
     }
 
     #[test]

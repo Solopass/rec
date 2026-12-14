@@ -9,6 +9,7 @@ window_title = ""          # optional regex for window title
 capture_cursor = true
 framerate = 60
 hdr_tonemap = false        # enable if recording a Windows HDR desktop
+watch_exes = []            # e.g. ["cs2.exe", "deadlock.exe"] to auto-arm replay buffer
 
 [video]
 codec = "av1_amf"          # "av1_amf" | "hevc_amf" | "h264_amf"
@@ -35,6 +36,7 @@ preanalysis = false        # experimental with vsrc_amf bgr0 surfaces
 enabled = false            # set true to record audio
 desktop_loopback = true    # capture system/game audio via Windows WASAPI loopback
 separate_tracks = true     # MKV: Track 1 = desktop, Track 2 = mic (false = mix together)
+mix_limiter = true         # apply soft limiter when mixing desktop + mic
 device = ""                # optional dshow mic name (run `rec devices` to list)
 bitrate = "192k"
 mic_denoise = false        # apply FFmpeg afftdn noise suppression to mic
@@ -48,6 +50,9 @@ screenshot_dir = "screenshots"
 replay_buffer_seconds = 30
 replay_segment_seconds = 5
 post_clip_seconds = 0      # extra seconds to capture after pressing Save Clip
+auto_name_by_app = true    # prefix recordings/clips with foreground app name
+auto_folder_by_app = false # organize recordings/clips into per-app subfolders
+start_with_windows = false # launch minimized on Windows login
 audio_cues = true          # subtle beep on start/stop/clip save
 visual_toast = false       # show Windows tray notification on start/stop/clip
 start_minimized = false    # start GUI hidden in the system tray
@@ -67,3 +72,4 @@ audio_bitrate = "128k"
 start_stop = "Ctrl+Shift+R"
 save_clip = "Ctrl+Shift+C"
 screenshot = "Ctrl+Shift+S"
+bookmark = "Ctrl+Shift+B"

@@ -15,17 +15,21 @@ use clap::{Parser, Subcommand};
 use config::Config;
 use ffmpeg::{FfmpegProcess, RunMode};
 use hotkeys::{HotkeyEvent, HotkeyListener};
-use telemetry::TelemetryMonitor;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use telemetry::TelemetryMonitor;
 
 #[derive(Parser)]
-#[command(name = "rec", version, about = "GPU-resident screen recorder wrapper for AMD AMF")]
+#[command(
+    name = "rec",
+    version,
+    about = "GPU-resident screen recorder wrapper for AMD AMF"
+)]
 struct Cli {
     /// Path to TOML configuration file
     #[arg(short, long, default_value = "rec.toml")]
@@ -140,6 +144,7 @@ fn run() -> Result<(), String> {
                 Path::new(&cfg.output.clip_dir),
                 cfg.output.replay_buffer_seconds,
                 cfg.output.replay_segment_seconds,
+                None,
             )?;
             println!("saved clip -> {}", path.display());
             let pruned = replay::enforce_storage_cap(
@@ -168,16 +173,54 @@ fn run() -> Result<(), String> {
 }
 
 fn make_recording_path(cfg: &Config) -> Result<PathBuf, String> {
-    let dir = Path::new(&cfg.output.record_dir);
-    fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let slug = if cfg.output.auto_name_by_app || cfg.output.auto_folder_by_app {
+        windows_enum::foreground_app_slug()
+    } else {
+        None
+    };
+    let mut dir = PathBuf::from(&cfg.output.record_dir);
+    if cfg.output.auto_folder_by_app {
+        if let Some(s) = &slug {
+            dir = dir.join(s);
+        }
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let mut path = dir.join(format!("{stamp}.mkv"));
+    let prefix = if cfg.output.auto_name_by_app {
+        slug.as_deref().map(|s| format!("{s}_")).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut path = dir.join(format!("{prefix}{stamp}.mkv"));
     let mut suffix = 1u32;
     while path.exists() {
-        path = dir.join(format!("{stamp}_{suffix}.mkv"));
+        path = dir.join(format!("{prefix}{stamp}_{suffix}.mkv"));
         suffix += 1;
     }
     Ok(path)
+}
+
+fn append_bookmark(active_mkv: &Path, out_time_ms: u64) -> Result<String, String> {
+    use std::io::Write;
+    let total_ms = out_time_ms;
+    let hours = total_ms / 3_600_000;
+    let mins = (total_ms % 3_600_000) / 60_000;
+    let secs = (total_ms % 60_000) / 1000;
+    let ms = total_ms % 1000;
+    let ts = format!("{hours:02}:{mins:02}:{secs:02}.{ms:03}");
+    let stem = active_mkv
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recording");
+    let parent = active_mkv.parent().unwrap_or_else(|| Path::new("."));
+    let sidecar = parent.join(format!("{stem}_bookmarks.txt"));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sidecar)
+        .map_err(|e| format!("failed to open {}: {e}", sidecar.display()))?;
+    writeln!(file, "{ts}").map_err(|e| format!("failed to write bookmark: {e}"))?;
+    Ok(ts)
 }
 
 fn run_record(
@@ -210,6 +253,7 @@ fn run_record(
         &cfg.hotkeys.start_stop,
         &cfg.hotkeys.save_clip,
         &cfg.hotkeys.screenshot,
+        &cfg.hotkeys.bookmark,
     )
     .ok();
     let mut telemetry = TelemetryMonitor::new();
@@ -254,6 +298,12 @@ fn run_record(
                     HotkeyEvent::Screenshot => {
                         if let Ok(path) = ffmpeg::take_screenshot(cfg, None) {
                             println!("\nsaved screenshot -> {}", path.display());
+                        }
+                    }
+                    HotkeyEvent::Bookmark => {
+                        let ms = proc.stats().out_time_ms;
+                        if let Ok(ts) = append_bookmark(&output_path, ms) {
+                            println!("\nbookmarked {ts}");
                         }
                     }
                     HotkeyEvent::SaveClip => {}
@@ -307,6 +357,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         &cfg.hotkeys.start_stop,
         &cfg.hotkeys.save_clip,
         &cfg.hotkeys.screenshot,
+        &cfg.hotkeys.bookmark,
     )?;
     println!(
         "replay buffer active ({}s). Press {} to save clip, Ctrl+C to quit.",
@@ -351,11 +402,29 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
             match ev {
                 HotkeyEvent::SaveClip => {
                     println!();
+                    let slug = if cfg.output.auto_name_by_app || cfg.output.auto_folder_by_app {
+                        windows_enum::foreground_app_slug()
+                    } else {
+                        None
+                    };
+                    let target_clip_dir = if cfg.output.auto_folder_by_app {
+                        slug.as_ref()
+                            .map(|s| clip_dir.join(s))
+                            .unwrap_or_else(|| clip_dir.clone())
+                    } else {
+                        clip_dir.clone()
+                    };
+                    let prefix = if cfg.output.auto_name_by_app {
+                        slug.as_deref()
+                    } else {
+                        None
+                    };
                     match replay::save_clip(
                         &replay_dir,
-                        &clip_dir,
+                        &target_clip_dir,
                         cfg.output.replay_buffer_seconds,
                         cfg.output.replay_segment_seconds,
+                        prefix,
                     ) {
                         Ok(path) => {
                             println!("saved clip -> {}", path.display());
@@ -381,6 +450,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                         println!("\nsaved screenshot -> {}", path.display());
                     }
                 }
+                HotkeyEvent::Bookmark => {}
             }
         }
         thread::sleep(Duration::from_millis(100));
@@ -402,8 +472,13 @@ fn run_stream(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
     );
     println!("streaming to {}", cfg.stream.rtmp_url);
 
-    let mut proc = FfmpegProcess::spawn(cfg, RunMode::Stream { rtmp_target: target })
-        .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
+    let mut proc = FfmpegProcess::spawn(
+        cfg,
+        RunMode::Stream {
+            rtmp_target: target,
+        },
+    )
+    .map_err(|e| format!("failed to start ffmpeg: {e}"))?;
     let mut last_print = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -432,6 +507,7 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         &cfg.hotkeys.start_stop,
         &cfg.hotkeys.save_clip,
         &cfg.hotkeys.screenshot,
+        &cfg.hotkeys.bookmark,
     )?;
     println!(
         "watching for hotkey {} (Ctrl+C to quit)...",
@@ -479,6 +555,13 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                 HotkeyEvent::Screenshot => {
                     if let Ok(path) = ffmpeg::take_screenshot(cfg, None) {
                         println!("saved screenshot -> {}", path.display());
+                    }
+                }
+                HotkeyEvent::Bookmark => {
+                    if let Some((proc, path)) = &active {
+                        if let Ok(ts) = append_bookmark(path, proc.stats().out_time_ms) {
+                            println!("bookmarked {ts}");
+                        }
                     }
                 }
                 HotkeyEvent::SaveClip => {}

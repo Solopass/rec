@@ -32,6 +32,7 @@ pub fn save_clip(
     clip_dir: &Path,
     buffer_seconds: u32,
     segment_seconds: u32,
+    prefix: Option<&str>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(clip_dir)
         .map_err(|e| format!("failed to create {}: {e}", clip_dir.display()))?;
@@ -58,10 +59,11 @@ pub fn save_clip(
 
     let now_local = Local::now();
     let stamp = now_local.format("%Y-%m-%d_%H-%M-%S_%3f");
-    let mut out_path = clip_dir.join(format!("clip_{stamp}.mkv"));
+    let tag = prefix.map(|p| format!("{p}_")).unwrap_or_default();
+    let mut out_path = clip_dir.join(format!("{tag}clip_{stamp}.mkv"));
     let mut suffix = 1u32;
     while out_path.exists() {
-        out_path = clip_dir.join(format!("clip_{stamp}_{suffix}.mkv"));
+        out_path = clip_dir.join(format!("{tag}clip_{stamp}_{suffix}.mkv"));
         suffix += 1;
     }
 
@@ -88,11 +90,20 @@ pub fn save_clip(
         .collect::<Vec<_>>()
         .join("\n");
 
-    fs::write(&list_path, list_body)
-        .map_err(|e| format!("failed to write concat list: {e}"))?;
+    fs::write(&list_path, list_body).map_err(|e| format!("failed to write concat list: {e}"))?;
 
     let status = ffmpeg_command()
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+        ])
         .arg(&list_path)
         .args(["-c", "copy"])
         .arg(&out_path)
@@ -113,15 +124,17 @@ pub fn save_clip_from_recording(
     active_mkv: &Path,
     clip_dir: &Path,
     buffer_seconds: u32,
+    prefix: Option<&str>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(clip_dir)
         .map_err(|e| format!("failed to create {}: {e}", clip_dir.display()))?;
 
     let stamp = Local::now().format("%Y-%m-%d_%H-%M-%S_%3f");
-    let mut out_path = clip_dir.join(format!("clip_{stamp}.mkv"));
+    let tag = prefix.map(|p| format!("{p}_")).unwrap_or_default();
+    let mut out_path = clip_dir.join(format!("{tag}clip_{stamp}.mkv"));
     let mut suffix = 1u32;
     while out_path.exists() {
-        out_path = clip_dir.join(format!("clip_{stamp}_{suffix}.mkv"));
+        out_path = clip_dir.join(format!("{tag}clip_{stamp}_{suffix}.mkv"));
         suffix += 1;
     }
 
@@ -161,19 +174,7 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
 
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata() {
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                files.push((path, meta.len(), mtime));
-            }
-        }
+        collect_mkv_for_cap(&dir, 0, &mut files);
     }
 
     let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
@@ -194,6 +195,26 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
         }
     }
     removed
+}
+
+fn collect_mkv_for_cap(dir: &Path, depth: u8, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && depth == 0 {
+            collect_mkv_for_cap(&path, 1, out);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            out.push((path, meta.len(), mtime));
+        }
+    }
 }
 
 fn collect_segments(replay_dir: &Path) -> Result<Vec<(PathBuf, SystemTime)>, String> {

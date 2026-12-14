@@ -24,6 +24,7 @@ pub struct CaptureConfig {
     pub capture_cursor: bool,
     pub framerate: u32,
     pub hdr_tonemap: bool,
+    pub watch_exes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -54,6 +55,7 @@ pub struct AudioConfig {
     pub enabled: bool,
     pub desktop_loopback: bool,
     pub separate_tracks: bool,
+    pub mix_limiter: bool,
     pub device: String,
     pub bitrate: String,
     pub mic_denoise: bool,
@@ -70,6 +72,9 @@ pub struct OutputConfig {
     pub replay_buffer_seconds: u32,
     pub replay_segment_seconds: u32,
     pub post_clip_seconds: u32,
+    pub auto_name_by_app: bool,
+    pub auto_folder_by_app: bool,
+    pub start_with_windows: bool,
     pub audio_cues: bool,
     pub visual_toast: bool,
     pub start_minimized: bool,
@@ -95,6 +100,7 @@ pub struct HotkeysConfig {
     pub start_stop: String,
     pub save_clip: String,
     pub screenshot: String,
+    pub bookmark: String,
 }
 
 impl Default for Config {
@@ -121,6 +127,7 @@ impl Default for CaptureConfig {
             capture_cursor: true,
             framerate: 60,
             hdr_tonemap: false,
+            watch_exes: Vec::new(),
         }
     }
 }
@@ -155,6 +162,7 @@ impl Default for AudioConfig {
             enabled: false,
             desktop_loopback: true,
             separate_tracks: true,
+            mix_limiter: true,
             device: String::new(),
             bitrate: "192k".into(),
             mic_denoise: false,
@@ -173,6 +181,9 @@ impl Default for OutputConfig {
             replay_buffer_seconds: 30,
             replay_segment_seconds: 5,
             post_clip_seconds: 0,
+            auto_name_by_app: true,
+            auto_folder_by_app: false,
+            start_with_windows: false,
             audio_cues: true,
             visual_toast: false,
             start_minimized: false,
@@ -202,6 +213,7 @@ impl Default for HotkeysConfig {
             start_stop: "Ctrl+Shift+R".into(),
             save_clip: "Ctrl+Shift+C".into(),
             screenshot: "Ctrl+Shift+S".into(),
+            bookmark: "Ctrl+Shift+B".into(),
         }
     }
 }
@@ -223,8 +235,8 @@ impl Config {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self)
-            .map_err(|e| format!("failed to serialize config: {e}"))?;
+        let body =
+            toml::to_string_pretty(self).map_err(|e| format!("failed to serialize config: {e}"))?;
         fs::write(path, body).map_err(|e| format!("failed to write {}: {e}", path.display()))
     }
 

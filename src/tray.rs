@@ -55,8 +55,7 @@ impl TrayHandle {
         use std::sync::mpsc::channel;
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
         use windows_sys::Win32::UI::Shell::{
-            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-            Shell_NotifyIconW,
+            NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -91,7 +90,8 @@ impl TrayHandle {
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                         ) as *const mpsc::Sender<TrayEvent>;
                         if !tx_ptr.is_null() {
-                            let state = &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
+                            let state =
+                                &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
                             if ev == WM_LBUTTONUP {
                                 let _ = state.0.send(TrayEvent::ShowWindow);
                                 if let Some(w) = &state.1 {
@@ -125,7 +125,8 @@ impl TrayHandle {
                         let tx_ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                             hwnd,
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                        ) as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>);
+                        )
+                            as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>);
                         if !tx_ptr.is_null() {
                             let state = &*(tx_ptr);
                             let _ = state.0.send(TrayEvent::ShowWindow);
@@ -141,7 +142,8 @@ impl TrayHandle {
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                         ) as *const mpsc::Sender<TrayEvent>;
                         if !tx_ptr.is_null() {
-                            let state = &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
+                            let state =
+                                &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
                             match wparam & 0xFFFF {
                                 CMD_SHOW => {
                                     let _ = state.0.send(TrayEvent::ShowWindow);
@@ -304,4 +306,76 @@ impl TrayHandle {
     }
 
     pub fn show_toast(&self, _enabled: bool, _title: &str, _body: &str) {}
+}
+
+/// Copy a file path onto the Windows clipboard as `CF_HDROP` so it can be pasted
+/// directly into Discord, Explorer, etc. with Ctrl+V.
+#[cfg(windows)]
+pub fn copy_file_to_clipboard(path: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::UI::Shell::DROPFILES;
+
+    const CF_HDROP: u32 = 15;
+
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let mut wide: Vec<u16> = clean.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+
+    let header_bytes = std::mem::size_of::<DROPFILES>();
+    let total_bytes = header_bytes + wide.len() * 2;
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("OpenClipboard failed".into());
+        }
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err("EmptyClipboard failed".into());
+        }
+        let hmem = GlobalAlloc(GHND, total_bytes);
+        if hmem.is_null() {
+            CloseClipboard();
+            return Err("GlobalAlloc failed".into());
+        }
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("GlobalLock failed".into());
+        }
+
+        let df = DROPFILES {
+            pFiles: header_bytes as u32,
+            pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 },
+            fNC: 0,
+            fWide: 1,
+        };
+        std::ptr::write(ptr as *mut DROPFILES, df);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(header_bytes),
+            wide.len() * 2,
+        );
+        GlobalUnlock(hmem);
+
+        if SetClipboardData(CF_HDROP, hmem).is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return Err("SetClipboardData(CF_HDROP) failed".into());
+        }
+        CloseClipboard();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn copy_file_to_clipboard(_path: &std::path::Path) -> Result<(), String> {
+    Err("Clipboard file copy is only supported on Windows".into())
 }
