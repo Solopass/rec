@@ -322,10 +322,15 @@ fn resolve_base_dir(config_path: &Path) -> Option<PathBuf> {
                 .unwrap_or_else(|_| parent.to_path_buf()),
         );
     }
+    if config_path.exists() {
+        if let Ok(cwd) = std::env::current_dir() {
+            return Some(cwd);
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             return Some(parent.to_path_buf());
         }
     }
-    None
+    std::env::current_dir().ok()
 }

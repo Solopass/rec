@@ -86,7 +86,7 @@ impl LoopbackPipe {
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_nodelay(true);
-            if let Err(e) = stream_loopback_to_writer(&mut stream, &stop_ref, &peak_ref) {
+            if let Err(e) = stream_loopback_to_writer(&mut stream, &stop_ref, &peak_ref, &err_ref) {
                 if !stop_ref.load(Ordering::SeqCst) {
                     if let Ok(mut g) = err_ref.lock() {
                         *g = Some(format!("wasapi loopback error: {e}"));
@@ -140,14 +140,15 @@ fn update_peak_max(peak_bits: &AtomicU32, amp: f32) {
 }
 
 #[cfg(windows)]
-fn stream_loopback_to_writer<W: Write>(
-    writer: &mut W,
-    stop: &AtomicBool,
-    peak_bits: &AtomicU32,
-) -> Result<(), String> {
-    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+struct ActiveWasapi {
+    audio_client: wasapi::AudioClient,
+    capture_client: wasapi::AudioCaptureClient,
+    bytes_per_frame: usize,
+}
 
-    let _ = wasapi::initialize_mta();
+#[cfg(windows)]
+fn open_default_loopback() -> Result<ActiveWasapi, String> {
+    use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
     let enumerator = DeviceEnumerator::new().map_err(|e| format!("DeviceEnumerator: {e}"))?;
     let device = enumerator
@@ -176,15 +177,68 @@ fn stream_loopback_to_writer<W: Write>(
         .start_stream()
         .map_err(|e| format!("start_stream: {e}"))?;
 
-    let bytes_per_frame = desired_format.get_blockalign() as usize; // 8 bytes (2 * f32)
-    let mut queue: VecDeque<u8> = VecDeque::with_capacity(48000 * bytes_per_frame);
+    let bytes_per_frame = desired_format.get_blockalign() as usize;
+    Ok(ActiveWasapi {
+        audio_client,
+        capture_client,
+        bytes_per_frame,
+    })
+}
+
+#[cfg(windows)]
+fn stream_loopback_to_writer<W: Write>(
+    writer: &mut W,
+    stop: &AtomicBool,
+    peak_bits: &AtomicU32,
+    last_error: &Mutex<Option<String>>,
+) -> Result<(), String> {
+    let _ = wasapi::initialize_mta();
+
+    let mut active = open_default_loopback()?;
+    let mut queue: VecDeque<u8> = VecDeque::with_capacity(48000 * active.bytes_per_frame);
     let mut stream_start = Instant::now();
     let mut frames_sent: u64 = 0;
 
-    while !stop.load(Ordering::SeqCst) {
-        if let Err(e) = capture_client.read_from_device_to_deque(&mut queue) {
-            let _ = audio_client.stop_stream();
-            return Err(format!("audio capture read failed: {e}"));
+    'outer: while !stop.load(Ordering::SeqCst) {
+        if let Err(e) = active.capture_client.read_from_device_to_deque(&mut queue) {
+            let _ = active.audio_client.stop_stream();
+            if let Ok(mut g) = last_error.lock() {
+                *g = Some(format!("audio device lost ({e}) — reconnecting..."));
+            }
+            peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            let retry_deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                // Keep feeding paced silence so FFmpeg's audio stream stays alive during switch.
+                let target_frames = (stream_start.elapsed().as_secs_f64() * 48_000.0) as u64;
+                let behind = target_frames.saturating_sub(frames_sent);
+                if behind > 48_000 {
+                    stream_start = Instant::now();
+                    frames_sent = 0;
+                } else if behind >= 480 {
+                    let emit_frames = behind.min(9_600) as usize;
+                    let silence = vec![0u8; emit_frames * active.bytes_per_frame];
+                    if !write_chunk(writer, &silence, stop) {
+                        break 'outer;
+                    }
+                    frames_sent += emit_frames as u64;
+                }
+
+                if let Ok(new_dev) = open_default_loopback() {
+                    active = new_dev;
+                    queue.clear();
+                    if let Ok(mut g) = last_error.lock() {
+                        *g = Some("audio device reconnected".into());
+                    }
+                    continue 'outer;
+                }
+                if Instant::now() >= retry_deadline {
+                    return Err(format!("audio capture read failed: {e}"));
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
         }
 
         if !queue.is_empty() {
@@ -200,7 +254,7 @@ fn stream_loopback_to_writer<W: Write>(
             if !write_chunk(writer, &chunk, stop) {
                 break;
             }
-            frames_sent += (chunk.len() / bytes_per_frame) as u64;
+            frames_sent += (chunk.len() / active.bytes_per_frame) as u64;
         } else {
             let target_frames = (stream_start.elapsed().as_secs_f64() * 48_000.0) as u64;
             let behind = target_frames.saturating_sub(frames_sent);
@@ -211,7 +265,7 @@ fn stream_loopback_to_writer<W: Write>(
                 thread::sleep(Duration::from_millis(5));
             } else if behind >= 480 {
                 let emit_frames = behind.min(9_600) as usize;
-                let silence = vec![0u8; emit_frames * bytes_per_frame];
+                let silence = vec![0u8; emit_frames * active.bytes_per_frame];
                 if !write_chunk(writer, &silence, stop) {
                     break;
                 }
@@ -222,7 +276,7 @@ fn stream_loopback_to_writer<W: Write>(
         }
     }
 
-    let _ = audio_client.stop_stream();
+    let _ = active.audio_client.stop_stream();
     Ok(())
 }
 

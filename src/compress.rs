@@ -100,7 +100,13 @@ pub fn compress_to_target_mb(input: &Path, target_mb: f64) -> Result<PathBuf, St
 
     let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
-    let out_path = parent.join(format!("{stem}_{}mb.mp4", target_mb as u32));
+    let mb_tag = target_mb as u32;
+    let mut out_path = parent.join(format!("{stem}_{mb_tag}mb.mp4"));
+    let mut suffix = 1u32;
+    while out_path.exists() {
+        out_path = parent.join(format!("{stem}_{mb_tag}mb_{suffix}.mp4"));
+        suffix += 1;
+    }
 
     let mut cmd = ffmpeg_cmd("ffmpeg");
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
@@ -109,13 +115,26 @@ pub fn compress_to_target_mb(input: &Path, target_mb: f64) -> Result<PathBuf, St
     if audio_count > 1 {
         let inputs: String = (0..audio_count).map(|i| format!("[0:a:{i}]")).collect();
         let filter = format!(
-            "{inputs}amix=inputs={audio_count}:duration=longest:normalize=0,alimiter=limit=0.95:level=false[a]"
+            "[0:v:0]scale=trunc(iw/2)*2:trunc(ih/2)*2[v];{inputs}amix=inputs={audio_count}:duration=longest:normalize=0,alimiter=limit=0.95:level=false[a]"
         );
-        cmd.args(["-filter_complex", &filter, "-map", "0:v:0", "-map", "[a]"]);
+        cmd.args(["-filter_complex", &filter, "-map", "[v]", "-map", "[a]"]);
     } else if audio_count == 0 {
-        cmd.args(["-map", "0:v:0", "-an"]);
+        cmd.args([
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-map",
+            "0:v:0",
+            "-an",
+        ]);
     } else {
-        cmd.args(["-map", "0:v:0", "-map", "0:a:0"]);
+        cmd.args([
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+        ]);
     }
 
     cmd.args([

@@ -335,6 +335,7 @@ fn run_record(
                             &output_path,
                             &target_clip_dir,
                             cfg.output.replay_buffer_seconds,
+                            Some(proc.stats().out_time_ms),
                             prefix.as_deref(),
                         ) {
                             Ok(path) => {
@@ -630,12 +631,13 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                     }
                 }
                 HotkeyEvent::SaveClip => {
-                    if let Some((_, path)) = &active {
+                    if let Some((proc, path)) = &active {
                         let (target_clip_dir, prefix) = resolve_clip_target(cfg);
                         match replay::save_clip_from_recording(
                             path,
                             &target_clip_dir,
                             cfg.output.replay_buffer_seconds,
+                            Some(proc.stats().out_time_ms),
                             prefix.as_deref(),
                         ) {
                             Ok(clip_path) => {

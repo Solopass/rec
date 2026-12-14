@@ -315,7 +315,7 @@ pub fn build_args_with_pipe(
             ""
         };
         filter_parts.push(format!(
-            "[0:a]{mic_filter_in}amix=inputs=2:duration=longest{limiter}[a]"
+            "[0:a]{mic_filter_in}amix=inputs=2:duration=first:dropout_transition=0:normalize=0{limiter}[a]"
         ));
     }
 
@@ -597,6 +597,51 @@ pub fn format_command_preview(cfg: &Config) -> String {
     format!("ffmpeg {}", quoted.join(" "))
 }
 
+fn build_screenshot_filter(cap: &CaptureConfig) -> String {
+    let base = if cap.mode.eq_ignore_ascii_case("window") {
+        let mut opts = vec![
+            format!("max_framerate={}", cap.framerate),
+            format!("capture_cursor={}", if cap.capture_cursor { 1 } else { 0 }),
+            "width=-8".to_string(),
+            "height=-8".to_string(),
+        ];
+        if cap.hdr_tonemap {
+            opts.push("output_fmt=16bit".to_string());
+        }
+        if !cap.window_exe.trim().is_empty() {
+            opts.push(format!(
+                "window_exe='{}'",
+                escape_filter_val(cap.window_exe.trim())
+            ));
+        }
+        if !cap.window_title.trim().is_empty() {
+            opts.push(format!(
+                "window_title='{}'",
+                escape_filter_val(cap.window_title.trim())
+            ));
+        }
+        format!("gfxcapture={}", opts.join(":"))
+    } else {
+        let mut opts = vec![
+            format!("monitor_idx={}", cap.monitor_index),
+            format!("max_framerate={}", cap.framerate),
+            format!("capture_cursor={}", if cap.capture_cursor { 1 } else { 0 }),
+        ];
+        if cap.hdr_tonemap {
+            opts.push("output_fmt=16bit".to_string());
+        }
+        format!("gfxcapture={}", opts.join(":"))
+    };
+
+    if cap.hdr_tonemap {
+        format!(
+            "{base},hwdownload,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=rgb24[v]"
+        )
+    } else {
+        format!("{base},hwdownload,format=bgra,format=rgb24[v]")
+    }
+}
+
 /// Capture a single PNG screenshot using the configured capture source.
 pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, String> {
     validate_capture_config(&cfg.capture)?;
@@ -623,35 +668,7 @@ pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, St
         }
     };
 
-    // Always use gfxcapture for PNG screenshots because d3d11 frames support hwdownload.
-    let base = if cfg.capture.mode.eq_ignore_ascii_case("window") {
-        build_capture_filter(&cfg.capture)
-    } else {
-        let mut opts = vec![
-            format!("monitor_idx={}", cfg.capture.monitor_index),
-            format!("max_framerate={}", cfg.capture.framerate),
-            format!(
-                "capture_cursor={}",
-                if cfg.capture.capture_cursor { 1 } else { 0 }
-            ),
-        ];
-        if cfg.capture.hdr_tonemap {
-            opts.push("output_fmt=16bit".to_string());
-        }
-        let b = format!("gfxcapture={}", opts.join(":"));
-        if cfg.capture.hdr_tonemap {
-            format!(
-                "{b},hwdownload,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12"
-            )
-        } else {
-            b
-        }
-    };
-    let filter = if cfg.capture.hdr_tonemap {
-        format!("{base},format=rgb24[v]")
-    } else {
-        format!("{base},hwdownload,format=bgra,format=rgb24[v]")
-    };
+    let filter = build_screenshot_filter(&cfg.capture);
 
     let output = ffmpeg_command()
         .args([
@@ -811,8 +828,24 @@ mod tests {
         );
         let joined = args.join(" ");
         assert!(
-            joined.contains("amix=inputs=2:duration=longest,alimiter=limit=0.95:level=false[a]")
+            joined.contains(
+                "amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=false[a]"
+            )
         );
+    }
+
+    #[test]
+    fn screenshot_filter_desktop_hdr_avoids_nv12_and_dup_monitor_idx() {
+        let mut cfg = Config::default();
+        cfg.capture.mode = "desktop".into();
+        cfg.capture.monitor_index = 1;
+        cfg.capture.hdr_tonemap = true;
+        let filter = build_screenshot_filter(&cfg.capture);
+        assert!(filter.contains("gfxcapture=monitor_idx=1:"));
+        assert_eq!(filter.matches("monitor_idx=").count(), 1);
+        assert!(filter.contains("output_fmt=16bit"));
+        assert!(!filter.contains("format=nv12"));
+        assert!(filter.ends_with(",format=rgb24[v]"));
     }
 
     #[test]

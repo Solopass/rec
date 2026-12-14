@@ -44,12 +44,10 @@ pub fn save_clip(
         return Err("no replay segments found yet".into());
     }
 
-    // Drop the newest segment if it may still be actively written/buffered by ffmpeg.
-    let now = SystemTime::now();
-    let safe_age = Duration::from_secs(segment_seconds.max(1) as u64 + 1);
+    // Drop the newest segment if it is still open in FFmpeg.
     if segments.len() > 1 {
-        if let Some((_, modified)) = segments.last() {
-            if now.duration_since(*modified).unwrap_or_default() < safe_age {
+        if let Some((last_path, last_mtime)) = segments.last() {
+            if is_segment_still_open(last_path, *last_mtime, segment_seconds) {
                 segments.pop();
             }
         }
@@ -130,6 +128,7 @@ pub fn save_clip_from_recording(
     active_mkv: &Path,
     clip_dir: &Path,
     buffer_seconds: u32,
+    elapsed_ms: Option<u64>,
     prefix: Option<&str>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(clip_dir)
@@ -144,18 +143,26 @@ pub fn save_clip_from_recording(
         suffix += 1;
     }
 
+    let (seek_flag, seek_val) = match elapsed_ms {
+        Some(ms) if ms > 0 => {
+            let start_s = (ms as f64 / 1000.0 - buffer_seconds as f64).max(0.0);
+            ("-ss", format!("{start_s:.3}"))
+        }
+        _ => ("-sseof", format!("-{}", buffer_seconds.max(1))),
+    };
+
     let out = ffmpeg_command()
         .args([
             "-y",
             "-hide_banner",
             "-loglevel",
             "error",
-            "-sseof",
-            &format!("-{}", buffer_seconds.max(1)),
+            seek_flag,
+            &seek_val,
             "-i",
         ])
         .arg(active_mkv)
-        .args(["-map", "0", "-c", "copy"])
+        .args(["-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero"])
         .arg(&out_path)
         .output()
         .map_err(|e| format!("failed to run ffmpeg clip extract: {e}"))?;
@@ -207,11 +214,52 @@ pub fn enforce_storage_cap(record_dir: &Path, clip_dir: &Path, max_gb: f64) -> u
             continue;
         }
         if fs::remove_file(&path).is_ok() {
+            remove_bookmark_sidecar(&path);
             total = total.saturating_sub(len);
             removed += 1;
         }
     }
     removed
+}
+
+/// Remove `<stem>_bookmarks.txt` next to a deleted `.mkv` file if present.
+pub fn remove_bookmark_sidecar(mkv_path: &Path) {
+    if mkv_path.extension().and_then(|e| e.to_str()) != Some("mkv") {
+        return;
+    }
+    if let (Some(parent), Some(stem)) = (
+        mkv_path.parent(),
+        mkv_path.file_stem().and_then(|s| s.to_str()),
+    ) {
+        let sidecar = parent.join(format!("{stem}_bookmarks.txt"));
+        if sidecar.exists() {
+            let _ = fs::remove_file(sidecar);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_segment_still_open(path: &Path, _modified: SystemTime, _segment_seconds: u32) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(_) => false,
+        Err(e) => e.raw_os_error() == Some(ERROR_SHARING_VIOLATION),
+    }
+}
+
+#[cfg(not(windows))]
+fn is_segment_still_open(_path: &Path, modified: SystemTime, segment_seconds: u32) -> bool {
+    let safe_age = Duration::from_secs(segment_seconds.max(1) as u64 + 1);
+    SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default()
+        < safe_age
 }
 
 fn collect_media_for_cap(

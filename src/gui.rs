@@ -11,8 +11,12 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+const WINDOW_TITLE: &str = "rec — AMD RX 9070 XT Recorder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -56,14 +60,14 @@ pub fn run_gui(config_path: PathBuf, force_minimized: bool) -> Result<(), String
     };
 
     eframe::run_native(
-        "rec — AMD RX 9070 XT Recorder",
+        WINDOW_TITLE,
         options,
         Box::new(move |cc| Ok(Box::new(RecApp::new(config_path, cfg, cc.egui_ctx.clone())))),
     )
     .map_err(|e| format!("GUI error: {e}"))
 }
 
-struct RecApp {
+struct RecState {
     config_path: PathBuf,
     cfg: Config,
     tab: Tab,
@@ -73,12 +77,15 @@ struct RecApp {
     hotkeys: Option<HotkeyListener>,
     active_hotkeys: (String, String, String, String),
     wakeup: Arc<dyn Fn() + Send + Sync>,
+    main_hwnd: Arc<AtomicIsize>,
     tray: Option<TrayHandle>,
     force_exit: bool,
     telemetry: TelemetryMonitor,
     last_telemetry: TelemetrySnapshot,
     last_stats: ProgressStats,
+    last_audio_db: Option<f32>,
     last_sample: Instant,
+    last_audio_sample: Instant,
     started_at: Instant,
     last_frame_progress: Instant,
     last_out_time_ms: u64,
@@ -92,11 +99,11 @@ struct RecApp {
     audio_devices: Vec<String>,
     open_windows: Vec<WindowEntry>,
     media_files: Vec<MediaFile>,
-    job_rx: Option<(
-        MediaJobKind,
-        std::sync::mpsc::Receiver<Result<PathBuf, String>>,
-    )>,
-    duration_rx: Option<(PathBuf, std::sync::mpsc::Receiver<Result<f64, String>>)>,
+    job_rx: Option<(MediaJobKind, mpsc::Receiver<Result<PathBuf, String>>)>,
+    duration_rx: Option<(PathBuf, mpsc::Receiver<Result<f64, String>>)>,
+    clip_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    shot_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    devices_rx: Option<mpsc::Receiver<Vec<String>>>,
     pending_clip_at: Option<Instant>,
     library_filter: String,
     trim_target: Option<PathBuf>,
@@ -105,9 +112,19 @@ struct RecApp {
     delete_confirm: Option<PathBuf>,
 }
 
+struct RecApp {
+    state: Arc<Mutex<RecState>>,
+}
+
 impl RecApp {
     fn new(config_path: PathBuf, cfg: Config, ctx: egui::Context) -> Self {
-        let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let wakeup: Arc<dyn Fn() + Send + Sync> = {
+            let c = ctx.clone();
+            Arc::new(move || c.request_repaint())
+        };
+        let main_hwnd = Arc::new(AtomicIsize::new(
+            tray::find_window_by_title(WINDOW_TITLE).unwrap_or(0),
+        ));
         let hotkeys = HotkeyListener::start_with_wakeup(
             &cfg.hotkeys.start_stop,
             &cfg.hotkeys.save_clip,
@@ -123,7 +140,8 @@ impl RecApp {
             cfg.hotkeys.bookmark.clone(),
         );
         let watch_exes_text = cfg.capture.watch_exes.join(", ");
-        let tray = TrayHandle::start_with_wakeup(Some(Arc::clone(&wakeup))).ok();
+        let tray =
+            TrayHandle::start_with_wakeup(Some(Arc::clone(&wakeup)), Arc::clone(&main_hwnd)).ok();
         let mut logs = VecDeque::with_capacity(40);
         if let Some(hk) = &hotkeys {
             logs.push_back(format!(
@@ -139,9 +157,18 @@ impl RecApp {
         } else {
             logs.push_back("Note: global hotkeys unavailable".into());
         }
-        let audio_devices = ffmpeg::list_dshow_audio_devices();
+
+        // Load audio devices off the UI thread at startup.
+        let (dev_tx, dev_rx) = mpsc::channel();
+        let dev_wake = Arc::clone(&wakeup);
+        thread::spawn(move || {
+            let _ = dev_tx.send(ffmpeg::list_dshow_audio_devices());
+            dev_wake();
+        });
+
         let open_windows = windows_enum::list_visible_windows();
-        let mut app = Self {
+        let now = Instant::now();
+        let mut st = RecState {
             config_path,
             cfg,
             tab: Tab::Recorder,
@@ -151,29 +178,33 @@ impl RecApp {
             hotkeys,
             active_hotkeys,
             wakeup,
+            main_hwnd,
             tray,
             force_exit: false,
             telemetry: TelemetryMonitor::new(),
             last_telemetry: TelemetrySnapshot::default(),
             last_stats: ProgressStats::default(),
-            last_sample: Instant::now()
-                .checked_sub(Duration::from_secs(2))
-                .unwrap_or_else(Instant::now),
-            started_at: Instant::now(),
-            last_frame_progress: Instant::now(),
+            last_audio_db: None,
+            last_sample: now.checked_sub(Duration::from_secs(2)).unwrap_or(now),
+            last_audio_sample: now,
+            started_at: now,
+            last_frame_progress: now,
             last_out_time_ms: 0,
             stall_alerted: false,
             auto_armed: false,
             auto_arm_suppressed: false,
-            last_watch_check: Instant::now(),
+            last_watch_check: now,
             watch_exes_text,
             logs,
             status_banner: String::new(),
-            audio_devices,
+            audio_devices: Vec::new(),
             open_windows,
             media_files: Vec::new(),
             job_rx: None,
             duration_rx: None,
+            clip_rx: None,
+            shot_rx: None,
+            devices_rx: Some(dev_rx),
             pending_clip_at: None,
             library_filter: String::new(),
             trim_target: None,
@@ -181,10 +212,34 @@ impl RecApp {
             trim_end: 10.0,
             delete_confirm: None,
         };
-        app.refresh_library();
-        app
-    }
+        st.refresh_library();
 
+        let state = Arc::new(Mutex::new(st));
+        let bg_state = Arc::clone(&state);
+        let bg_ctx = ctx;
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                let Ok(mut guard) = bg_state.lock() else {
+                    break;
+                };
+                if guard.force_exit {
+                    break;
+                }
+                if guard.tick_background(&bg_ctx) {
+                    bg_ctx.request_repaint();
+                }
+                if guard.force_exit {
+                    break;
+                }
+            }
+        });
+
+        Self { state }
+    }
+}
+
+impl RecState {
     fn reload_hotkeys_if_changed(&mut self) {
         let desired = (
             self.cfg.hotkeys.start_stop.clone(),
@@ -195,7 +250,6 @@ impl RecApp {
         if desired == self.active_hotkeys && self.hotkeys.is_some() {
             return;
         }
-        // Validate non-empty hotkey specs before dropping the active listener.
         for (label, spec) in [
             ("start_stop", &desired.0),
             ("save_clip", &desired.1),
@@ -210,7 +264,6 @@ impl RecApp {
                 }
             }
         }
-        // Drop old listener first so Win32 hotkeys are unregistered before re-registering.
         self.hotkeys = None;
         match HotkeyListener::start_with_wakeup(
             &desired.0,
@@ -417,6 +470,7 @@ impl RecApp {
         }
         self.kind = ActiveKind::Idle;
         self.last_stats = ProgressStats::default();
+        self.last_audio_db = None;
     }
 
     fn queue_clip(&mut self) {
@@ -430,8 +484,11 @@ impl RecApp {
     }
 
     fn save_clip(&mut self) {
+        if self.clip_rx.is_some() {
+            return;
+        }
         let replay_dir = self.cfg.resolve_dir(&self.cfg.output.replay_dir);
-        let base_clip_dir = PathBuf::from(&self.cfg.output.clip_dir);
+        let base_clip_dir = self.cfg.resolve_dir(&self.cfg.output.clip_dir);
         let slug = if self.cfg.output.auto_name_by_app || self.cfg.output.auto_folder_by_app {
             windows_enum::foreground_app_slug()
         } else {
@@ -442,58 +499,47 @@ impl RecApp {
                 .map(|s| base_clip_dir.join(s))
                 .unwrap_or_else(|| base_clip_dir.clone())
         } else {
-            base_clip_dir.clone()
+            base_clip_dir
         };
         let prefix = if self.cfg.output.auto_name_by_app {
-            slug.as_deref()
+            slug
         } else {
             None
         };
-        let result = match self.kind {
-            ActiveKind::Recording => match &self.active_output {
-                Some(active_path) => replay::save_clip_from_recording(
-                    active_path,
+
+        let kind = self.kind;
+        let active_out = self.active_output.clone();
+        let buf_secs = self.cfg.output.replay_buffer_seconds;
+        let seg_secs = self.cfg.output.replay_segment_seconds;
+        let elapsed_ms = Some(self.last_stats.out_time_ms);
+        let wake = Arc::clone(&self.wakeup);
+        let (tx, rx) = mpsc::channel();
+        self.clip_rx = Some(rx);
+
+        thread::spawn(move || {
+            let res = match kind {
+                ActiveKind::Recording => match active_out {
+                    Some(p) => replay::save_clip_from_recording(
+                        &p,
+                        &clip_dir,
+                        buf_secs,
+                        elapsed_ms,
+                        prefix.as_deref(),
+                    ),
+                    None => Err("no active recording file".into()),
+                },
+                ActiveKind::Replay => replay::save_clip(
+                    &replay_dir,
                     &clip_dir,
-                    self.cfg.output.replay_buffer_seconds,
-                    prefix,
+                    buf_secs,
+                    seg_secs,
+                    prefix.as_deref(),
                 ),
-                None => Err("no active recording file".into()),
-            },
-            ActiveKind::Replay => replay::save_clip(
-                &replay_dir,
-                &clip_dir,
-                self.cfg.output.replay_buffer_seconds,
-                self.cfg.output.replay_segment_seconds,
-                prefix,
-            ),
-            _ => Err("not recording or replaying".into()),
-        };
-        match result {
-            Ok(path) => {
-                tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
-                if let Some(t) = &self.tray {
-                    t.show_toast(
-                        self.cfg.output.visual_toast,
-                        "rec",
-                        &format!(
-                            "Clip saved: {}",
-                            path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                        ),
-                    );
-                }
-                self.log(format!("Saved clip -> {}", path.display()));
-                let pruned = replay::enforce_storage_cap(
-                    &self.cfg.resolve_dir(&self.cfg.output.record_dir),
-                    &base_clip_dir,
-                    self.cfg.output.max_storage_gb,
-                );
-                if pruned > 0 {
-                    self.log(format!("Pruned {pruned} old file(s) for storage cap"));
-                }
-                self.refresh_library();
-            }
-            Err(e) => self.log(format!("Clip save failed: {e}")),
-        }
+                _ => Err("not recording or replaying".into()),
+            };
+            let _ = tx.send(res);
+            wake();
+        });
     }
 
     fn add_bookmark(&mut self) {
@@ -534,26 +580,39 @@ impl RecApp {
     }
 
     fn take_screenshot(&mut self) {
-        match ffmpeg::take_screenshot(&self.cfg, None) {
-            Ok(path) => {
-                tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
-                if let Some(t) = &self.tray {
-                    t.show_toast(
-                        self.cfg.output.visual_toast,
-                        "rec",
-                        &format!(
-                            "Screenshot: {}",
-                            path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                        ),
-                    );
-                }
-                self.log(format!("Saved screenshot -> {}", path.display()));
-            }
-            Err(e) => self.log(format!("Screenshot failed: {e}")),
+        if self.shot_rx.is_some() {
+            return;
         }
+        let cfg = self.cfg.clone();
+        let wake = Arc::clone(&self.wakeup);
+        let (tx, rx) = mpsc::channel();
+        self.shot_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(ffmpeg::take_screenshot(&cfg, None));
+            wake();
+        });
     }
 
-    fn poll_background(&mut self, ctx: &egui::Context) {
+    fn refresh_audio_devices_async(&mut self) {
+        if self.devices_rx.is_some() {
+            return;
+        }
+        let wake = Arc::clone(&self.wakeup);
+        let (tx, rx) = mpsc::channel();
+        self.devices_rx = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(ffmpeg::list_dshow_audio_devices());
+            wake();
+        });
+    }
+
+    /// Runs on a 100ms background thread (as well as UI wakeups) so hotkeys,
+    /// tray actions, auto-arm, stall detection, and clip timers stay alive while
+    /// the window is hidden to the tray.
+    fn tick_background(&mut self, ctx: &egui::Context) -> bool {
+        let mut dirty = false;
+
+        let mut pending_audio_err: Option<String> = None;
         if let Some(p) = self.proc.as_mut() {
             match p.try_wait() {
                 Ok(Some(status)) => {
@@ -563,6 +622,7 @@ impl RecApp {
                     self.active_output = None;
                     self.pending_clip_at = None;
                     self.last_stats = ProgressStats::default();
+                    self.last_audio_db = None;
                     if status.success() {
                         self.log("FFmpeg finished cleanly");
                     } else {
@@ -572,11 +632,15 @@ impl RecApp {
                         }
                     }
                     self.refresh_library();
+                    dirty = true;
                 }
                 Ok(None) => {
                     self.last_stats = p.stats();
-                    if let Some(err) = p.take_audio_error() {
-                        self.log(err);
+                    pending_audio_err = p.take_audio_error();
+                    if self.last_audio_sample.elapsed() >= Duration::from_millis(80) {
+                        self.last_audio_db = p.audio_peak_db();
+                        self.last_audio_sample = Instant::now();
+                        dirty = true;
                     }
                     if self.last_stats.out_time_ms != self.last_out_time_ms
                         || self.last_stats.fps > 0.0
@@ -594,12 +658,18 @@ impl RecApp {
                         if let Some(t) = &self.tray {
                             t.show_toast(true, "rec", msg);
                         }
+                        dirty = true;
                     }
                 }
                 Err(e) => {
                     self.log(format!("Process poll error: {e}"));
+                    dirty = true;
                 }
             }
+        }
+        if let Some(err) = pending_audio_err {
+            self.log(err);
+            dirty = true;
         }
 
         let events: Vec<HotkeyEvent> = self
@@ -608,6 +678,7 @@ impl RecApp {
             .map(|hk| hk.rx.try_iter().collect())
             .unwrap_or_default();
         for ev in events {
+            dirty = true;
             match ev {
                 HotkeyEvent::StartStop => {
                     if self.kind == ActiveKind::Idle {
@@ -636,8 +707,10 @@ impl RecApp {
             .map(|t| t.rx.try_iter().collect())
             .unwrap_or_default();
         for ev in tray_events {
+            dirty = true;
             match ev {
                 TrayEvent::ShowWindow => {
+                    tray::restore_native_window(self.main_hwnd.load(Ordering::Relaxed));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -645,6 +718,8 @@ impl RecApp {
                 TrayEvent::Exit => {
                     self.stop_active();
                     self.force_exit = true;
+                    tray::restore_native_window(self.main_hwnd.load(Ordering::Relaxed));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -654,6 +729,92 @@ impl RecApp {
             if Instant::now() >= deadline {
                 self.pending_clip_at = None;
                 self.save_clip();
+                dirty = true;
+            }
+        }
+
+        if let Some(rx) = &self.clip_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.clip_rx = None;
+                    dirty = true;
+                    match res {
+                        Ok(path) => {
+                            tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
+                            if let Some(t) = &self.tray {
+                                t.show_toast(
+                                    self.cfg.output.visual_toast,
+                                    "rec",
+                                    &format!(
+                                        "Clip saved: {}",
+                                        path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                                    ),
+                                );
+                            }
+                            self.log(format!("Saved clip -> {}", path.display()));
+                            let pruned = replay::enforce_storage_cap(
+                                &self.cfg.resolve_dir(&self.cfg.output.record_dir),
+                                &self.cfg.resolve_dir(&self.cfg.output.clip_dir),
+                                self.cfg.output.max_storage_gb,
+                            );
+                            if pruned > 0 {
+                                self.log(format!("Pruned {pruned} old file(s) for storage cap"));
+                            }
+                            self.refresh_library();
+                        }
+                        Err(e) => self.log(format!("Clip save failed: {e}")),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.clip_rx = None;
+                    dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.shot_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.shot_rx = None;
+                    dirty = true;
+                    match res {
+                        Ok(path) => {
+                            tray::play_cue(self.cfg.output.audio_cues, CueKind::Clip);
+                            if let Some(t) = &self.tray {
+                                t.show_toast(
+                                    self.cfg.output.visual_toast,
+                                    "rec",
+                                    &format!(
+                                        "Screenshot: {}",
+                                        path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+                                    ),
+                                );
+                            }
+                            self.log(format!("Saved screenshot -> {}", path.display()));
+                        }
+                        Err(e) => self.log(format!("Screenshot failed: {e}")),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.shot_rx = None;
+                    dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.devices_rx {
+            match rx.try_recv() {
+                Ok(devs) => {
+                    self.audio_devices = devs;
+                    self.devices_rx = None;
+                    dirty = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.devices_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -662,6 +823,7 @@ impl RecApp {
                 Ok(res) => {
                     let kind = *kind;
                     self.job_rx = None;
+                    dirty = true;
                     match res {
                         Ok(path) => {
                             let verb = match kind {
@@ -674,11 +836,12 @@ impl RecApp {
                         Err(e) => self.log(format!("Media job failed: {e}")),
                     }
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(mpsc::TryRecvError::Disconnected) => {
                     self.job_rx = None;
                     self.log("Media job worker exited unexpectedly");
+                    dirty = true;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -690,13 +853,14 @@ impl RecApp {
                     if self.trim_target.as_ref() == Some(&target) {
                         if let Ok(secs) = res {
                             self.trim_end = secs;
+                            dirty = true;
                         }
                     }
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(mpsc::TryRecvError::Disconnected) => {
                     self.duration_rx = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -713,6 +877,7 @@ impl RecApp {
                 if self.kind == ActiveKind::Replay {
                     self.auto_armed = true;
                 }
+                dirty = true;
             } else if !running {
                 self.auto_arm_suppressed = false;
                 if self.auto_armed && self.kind == ActiveKind::Replay {
@@ -720,6 +885,7 @@ impl RecApp {
                     self.stop_active();
                     self.auto_armed = false;
                     self.auto_arm_suppressed = false;
+                    dirty = true;
                 }
             }
         }
@@ -728,36 +894,47 @@ impl RecApp {
             let pid = self.proc.as_ref().map(|p| p.pid());
             self.last_telemetry = self.telemetry.sample(pid);
             self.last_sample = Instant::now();
+            dirty = true;
         }
+
+        dirty
     }
 }
 
 impl eframe::App for RecApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.force_exit && self.tray.is_some()
-        {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+
+        if st.main_hwnd.load(Ordering::Relaxed) == 0 {
+            if let Some(h) = tray::find_window_by_title(WINDOW_TITLE) {
+                st.main_hwnd.store(h, Ordering::Relaxed);
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !st.force_exit && st.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
-        self.poll_background(&ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
 
         egui::Panel::top("top_tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("rec");
                 ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Recorder, "Recorder");
+                ui.selectable_value(&mut st.tab, Tab::Recorder, "Recorder");
                 if ui
-                    .selectable_value(&mut self.tab, Tab::Library, "Recordings & Clips")
+                    .selectable_value(&mut st.tab, Tab::Library, "Recordings & Clips")
                     .clicked()
                 {
-                    self.refresh_library();
+                    st.refresh_library();
                 }
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+                ui.selectable_value(&mut st.tab, Tab::Settings, "Settings");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (label, color) = match self.kind {
+                    let (label, color) = match st.kind {
                         ActiveKind::Idle => ("IDLE", egui::Color32::GRAY),
                         ActiveKind::Recording => ("RECORDING", egui::Color32::RED),
                         ActiveKind::Replay => {
@@ -772,15 +949,15 @@ impl eframe::App for RecApp {
             });
         });
 
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Recorder => self.draw_recorder_tab(ui),
-            Tab::Library => self.draw_library_tab(ui),
-            Tab::Settings => self.draw_settings_tab(ui),
+        egui::CentralPanel::default().show(ui, |ui| match st.tab {
+            Tab::Recorder => st.draw_recorder_tab(ui),
+            Tab::Library => st.draw_library_tab(ui),
+            Tab::Settings => st.draw_settings_tab(ui),
         });
     }
 }
 
-impl RecApp {
+impl RecState {
     fn draw_recorder_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let idle = self.kind == ActiveKind::Idle;
@@ -823,7 +1000,10 @@ impl RecApp {
                 self.start_stream();
             }
 
-            if ui.button("Screenshot").clicked() {
+            if ui
+                .add_enabled(self.shot_rx.is_none(), egui::Button::new("Screenshot"))
+                .clicked()
+            {
                 self.take_screenshot();
             }
 
@@ -893,7 +1073,7 @@ impl RecApp {
                     ));
                     ui.end_row();
                 });
-            if let Some(db) = self.proc.as_ref().and_then(|p| p.audio_peak_db()) {
+            if let Some(db) = self.last_audio_db {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Desktop Audio:");
@@ -966,12 +1146,12 @@ impl RecApp {
                         let start = self.trim_start;
                         let end = self.trim_end;
                         let p = target.clone();
-                        let (tx, rx) = std::sync::mpsc::channel();
+                        let (tx, rx) = mpsc::channel();
                         let wake = Arc::clone(&self.wakeup);
                         self.job_rx = Some((MediaJobKind::Trim, rx));
                         self.trim_target = None;
                         self.log(format!("Trimming {name} ({start:.1}s - {end:.1}s)..."));
-                        std::thread::spawn(move || {
+                        thread::spawn(move || {
                             let _ = tx.send(crate::compress::trim_clip(&p, start, end));
                             wake();
                         });
@@ -1002,6 +1182,11 @@ impl RecApp {
             return;
         }
 
+        let active_canon = self
+            .active_output
+            .as_ref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("library_grid")
                 .striped(true)
@@ -1016,6 +1201,10 @@ impl RecApp {
                     ui.end_row();
 
                     for item in filtered {
+                        let item_canon =
+                            fs::canonicalize(&item.path).unwrap_or_else(|_| item.path.clone());
+                        let is_active = active_canon.as_ref() == Some(&item_canon);
+
                         ui.label(item.kind);
                         ui.monospace(&item.name);
                         ui.monospace(format!("{:.1} MB", item.size_mb));
@@ -1034,20 +1223,23 @@ impl RecApp {
                                     Err(e) => self.log(format!("Clipboard copy failed: {e}")),
                                 }
                             }
-                            if ui.button("Trim").clicked() {
+                            if ui
+                                .add_enabled(!is_active, egui::Button::new("Trim"))
+                                .clicked()
+                            {
                                 self.trim_target = Some(item.path.clone());
                                 self.trim_start = 0.0;
                                 self.trim_end = 10.0;
                                 let p = item.path.clone();
-                                let (tx, rx) = std::sync::mpsc::channel();
+                                let (tx, rx) = mpsc::channel();
                                 let wake = Arc::clone(&self.wakeup);
                                 self.duration_rx = Some((item.path.clone(), rx));
-                                std::thread::spawn(move || {
+                                thread::spawn(move || {
                                     let _ = tx.send(crate::compress::probe_duration_secs(&p));
                                     wake();
                                 });
                             }
-                            let busy = self.job_rx.is_some();
+                            let busy = self.job_rx.is_some() || is_active;
                             for mb in [10.0_f64, 25.0_f64] {
                                 if ui
                                     .add_enabled(
@@ -1057,14 +1249,14 @@ impl RecApp {
                                     .clicked()
                                 {
                                     let path = item.path.clone();
-                                    let (tx, rx) = std::sync::mpsc::channel();
+                                    let (tx, rx) = mpsc::channel();
                                     let wake = Arc::clone(&self.wakeup);
                                     self.job_rx = Some((MediaJobKind::Compress, rx));
                                     self.log(format!(
                                         "Compressing {} to {} MB...",
                                         item.name, mb as u32
                                     ));
-                                    std::thread::spawn(move || {
+                                    thread::spawn(move || {
                                         let _ = tx.send(crate::compress::compress_to_target_mb(
                                             &path, mb,
                                         ));
@@ -1076,6 +1268,7 @@ impl RecApp {
                                 if ui.button("Confirm").clicked() {
                                     match fs::remove_file(&item.path) {
                                         Ok(()) => {
+                                            replay::remove_bookmark_sidecar(&item.path);
                                             if self.trim_target.as_ref() == Some(&item.path) {
                                                 self.trim_target = None;
                                             }
@@ -1089,7 +1282,10 @@ impl RecApp {
                                 if ui.button("No").clicked() {
                                     self.delete_confirm = None;
                                 }
-                            } else if ui.button("Delete").clicked() {
+                            } else if ui
+                                .add_enabled(!is_active, egui::Button::new("Delete"))
+                                .clicked()
+                            {
                                 self.delete_confirm = Some(item.path.clone());
                             }
                         });
@@ -1182,6 +1378,7 @@ impl RecApp {
                                         .clicked()
                                     {
                                         self.cfg.capture.window_exe = regex;
+                                        self.cfg.capture.window_title.clear();
                                         self.cfg.capture.mode = "window".into();
                                     }
                                 }
@@ -1216,6 +1413,10 @@ impl RecApp {
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .collect();
+                        if self.cfg.capture.watch_exes.is_empty() {
+                            self.auto_armed = false;
+                            self.auto_arm_suppressed = false;
+                        }
                     }
                     ui.end_row();
                 });
@@ -1383,8 +1584,11 @@ impl RecApp {
                                     );
                                 }
                             });
-                        if ui.button("Refresh").clicked() {
-                            self.audio_devices = ffmpeg::list_dshow_audio_devices();
+                        if ui
+                            .add_enabled(self.devices_rx.is_none(), egui::Button::new("Refresh"))
+                            .clicked()
+                        {
+                            self.refresh_audio_devices_async();
                         }
                     });
                     ui.end_row();
@@ -1620,7 +1824,11 @@ fn parse_bitrate_mbps(spec: &str) -> Option<f64> {
     } else {
         (s, 1e-6)
     };
-    num.trim().parse::<f64>().ok().map(|v| v * mult)
+    num.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|v| v * mult)
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn truncate(s: &str, max: usize) -> String {

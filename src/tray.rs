@@ -1,8 +1,42 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 
 pub type Wakeup = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(windows)]
+pub fn find_window_by_title(title: &str) -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+    if hwnd.is_null() {
+        None
+    } else {
+        Some(hwnd as isize)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn find_window_by_title(_title: &str) -> Option<isize> {
+    None
+}
+
+#[cfg(windows)]
+pub fn restore_native_window(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd as _, SW_RESTORE);
+            SetForegroundWindow(hwnd as _);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_native_window(_hwnd: isize) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CueKind {
@@ -50,8 +84,14 @@ pub struct TrayHandle {
 }
 
 #[cfg(windows)]
+type TrayState = (mpsc::Sender<TrayEvent>, Option<Wakeup>, Arc<AtomicIsize>);
+
+#[cfg(windows)]
 impl TrayHandle {
-    pub fn start_with_wakeup(wakeup: Option<Wakeup>) -> Result<Self, String> {
+    pub fn start_with_wakeup(
+        wakeup: Option<Wakeup>,
+        main_hwnd: Arc<AtomicIsize>,
+    ) -> Result<Self, String> {
         use std::sync::mpsc::channel;
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
         use windows_sys::Win32::UI::Shell::{
@@ -91,9 +131,9 @@ impl TrayHandle {
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                         ) as *const mpsc::Sender<TrayEvent>;
                         if !tx_ptr.is_null() {
-                            let state =
-                                &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
+                            let state = &*(tx_ptr as *const TrayState);
                             if ev == WM_LBUTTONUP {
+                                restore_native_window(state.2.load(Ordering::Relaxed));
                                 let _ = state.0.send(TrayEvent::ShowWindow);
                                 if let Some(w) = &state.1 {
                                     w();
@@ -126,10 +166,10 @@ impl TrayHandle {
                         let tx_ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                             hwnd,
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                        )
-                            as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>);
+                        ) as *const TrayState;
                         if !tx_ptr.is_null() {
                             let state = &*(tx_ptr);
+                            restore_native_window(state.2.load(Ordering::Relaxed));
                             let _ = state.0.send(TrayEvent::ShowWindow);
                             if let Some(w) = &state.1 {
                                 w();
@@ -141,18 +181,19 @@ impl TrayHandle {
                         let tx_ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
                             hwnd,
                             windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                        ) as *const mpsc::Sender<TrayEvent>;
+                        ) as *const TrayState;
                         if !tx_ptr.is_null() {
-                            let state =
-                                &*(tx_ptr as *const (mpsc::Sender<TrayEvent>, Option<Wakeup>));
+                            let state = &*(tx_ptr);
                             match wparam & 0xFFFF {
                                 CMD_SHOW => {
+                                    restore_native_window(state.2.load(Ordering::Relaxed));
                                     let _ = state.0.send(TrayEvent::ShowWindow);
                                     if let Some(w) = &state.1 {
                                         w();
                                     }
                                 }
                                 CMD_EXIT => {
+                                    restore_native_window(state.2.load(Ordering::Relaxed));
                                     let _ = state.0.send(TrayEvent::Exit);
                                     if let Some(w) = &state.1 {
                                         w();
@@ -208,7 +249,7 @@ impl TrayHandle {
                 return;
             }
 
-            let tx_box = Box::new((tx, wakeup));
+            let tx_box: Box<TrayState> = Box::new((tx, wakeup, main_hwnd));
             let tx_raw = Box::into_raw(tx_box);
             windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                 hwnd,
@@ -314,7 +355,10 @@ impl Drop for TrayHandle {
 
 #[cfg(not(windows))]
 impl TrayHandle {
-    pub fn start_with_wakeup(_wakeup: Option<Wakeup>) -> Result<Self, String> {
+    pub fn start_with_wakeup(
+        _wakeup: Option<Wakeup>,
+        _main_hwnd: Arc<AtomicIsize>,
+    ) -> Result<Self, String> {
         let (_tx, rx) = mpsc::channel();
         Ok(Self { rx, handle: None })
     }
