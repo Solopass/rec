@@ -10,6 +10,7 @@ pub enum HotkeyEvent {
     SaveClip,
     Screenshot,
     Bookmark,
+    MuteMic,
 }
 
 pub struct HotkeyListener {
@@ -115,8 +116,9 @@ impl HotkeyListener {
         save_clip: &str,
         screenshot: &str,
         bookmark: &str,
+        mute_mic: &str,
     ) -> Result<Self, String> {
-        Self::start_with_wakeup(start_stop, save_clip, screenshot, bookmark, None)
+        Self::start_with_wakeup(start_stop, save_clip, screenshot, bookmark, mute_mic, None)
     }
 
     pub fn start_with_wakeup(
@@ -124,6 +126,7 @@ impl HotkeyListener {
         save_clip: &str,
         screenshot: &str,
         bookmark: &str,
+        mute_mic: &str,
         wakeup: Option<Wakeup>,
     ) -> Result<Self, String> {
         use std::sync::mpsc::channel;
@@ -138,6 +141,7 @@ impl HotkeyListener {
             (2i32, "save_clip", save_clip),
             (3i32, "screenshot", screenshot),
             (4i32, "bookmark", bookmark),
+            (5i32, "mute_mic", mute_mic),
         ];
 
         let mut warnings = Vec::new();
@@ -179,6 +183,7 @@ impl HotkeyListener {
                         2 => Some(HotkeyEvent::SaveClip),
                         3 => Some(HotkeyEvent::Screenshot),
                         4 => Some(HotkeyEvent::Bookmark),
+                        5 => Some(HotkeyEvent::MuteMic),
                         _ => None,
                     };
                     if let Some(ev) = ev {
@@ -231,8 +236,16 @@ impl HotkeyListener {
         _save_clip: &str,
         _screenshot: &str,
         _bookmark: &str,
+        _mute_mic: &str,
     ) -> Result<Self, String> {
-        Self::start_with_wakeup(_start_stop, _save_clip, _screenshot, _bookmark, None)
+        Self::start_with_wakeup(
+            _start_stop,
+            _save_clip,
+            _screenshot,
+            _bookmark,
+            _mute_mic,
+            None,
+        )
     }
 
     pub fn start_with_wakeup(
@@ -240,6 +253,7 @@ impl HotkeyListener {
         _save_clip: &str,
         _screenshot: &str,
         _bookmark: &str,
+        _mute_mic: &str,
         _wakeup: Option<Wakeup>,
     ) -> Result<Self, String> {
         let (_tx, rx) = mpsc::channel();

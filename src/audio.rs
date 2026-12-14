@@ -47,7 +47,7 @@ impl LoopbackPipe {
     /// Start a loopback-only TCP audio stream + WASAPI loopback thread that
     /// sends 48 kHz stereo f32le PCM to FFmpeg.
     #[cfg(windows)]
-    pub fn start() -> Result<Self, String> {
+    pub fn start_for_device(device_name: Option<String>) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("failed to bind audio loopback socket: {e}"))?;
         let addr = listener
@@ -86,7 +86,13 @@ impl LoopbackPipe {
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
             let _ = stream.set_nodelay(true);
-            if let Err(e) = stream_loopback_to_writer(&mut stream, &stop_ref, &peak_ref, &err_ref) {
+            if let Err(e) = stream_loopback_to_writer(
+                &mut stream,
+                &stop_ref,
+                &peak_ref,
+                &err_ref,
+                device_name.as_deref(),
+            ) {
                 if !stop_ref.load(Ordering::SeqCst) {
                     if let Ok(mut g) = err_ref.lock() {
                         *g = Some(format!("wasapi loopback error: {e}"));
@@ -105,9 +111,39 @@ impl LoopbackPipe {
     }
 
     #[cfg(not(windows))]
-    pub fn start() -> Result<Self, String> {
+    pub fn start_for_device(_device_name: Option<String>) -> Result<Self, String> {
         Err("WASAPI loopback is only supported on Windows".into())
     }
+}
+
+/// List active Windows playback (render) device names for the desktop audio picker.
+#[cfg(windows)]
+pub fn list_playback_devices() -> Vec<String> {
+    use wasapi::{DeviceEnumerator, Direction};
+    let _ = wasapi::initialize_mta();
+    let Ok(enumerator) = DeviceEnumerator::new() else {
+        return Vec::new();
+    };
+    let Ok(col) = enumerator.get_device_collection(Direction::Render) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let count = col.get_nbr_devices().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(dev) = col.get_device_at_index(i) {
+            if let Ok(name) = dev.get_friendlyname() {
+                if !name.trim().is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+#[cfg(not(windows))]
+pub fn list_playback_devices() -> Vec<String> {
+    Vec::new()
 }
 
 impl Drop for LoopbackPipe {
@@ -147,13 +183,30 @@ struct ActiveWasapi {
 }
 
 #[cfg(windows)]
-fn open_default_loopback() -> Result<ActiveWasapi, String> {
+fn open_loopback_device(target_name: Option<&str>) -> Result<ActiveWasapi, String> {
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
     let enumerator = DeviceEnumerator::new().map_err(|e| format!("DeviceEnumerator: {e}"))?;
-    let device = enumerator
-        .get_default_device(Direction::Render)
-        .map_err(|e| format!("get_default_device: {e}"))?;
+    let mut chosen = None;
+    if let Some(wanted) = target_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(col) = enumerator.get_device_collection(Direction::Render) {
+            let count = col.get_nbr_devices().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = col.get_device_at_index(i) {
+                    if dev.get_friendlyname().ok().as_deref() == Some(wanted) {
+                        chosen = Some(dev);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let device = match chosen {
+        Some(d) => d,
+        None => enumerator
+            .get_default_device(Direction::Render)
+            .map_err(|e| format!("get_default_device: {e}"))?,
+    };
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|e| format!("get_iaudioclient: {e}"))?;
@@ -191,10 +244,11 @@ fn stream_loopback_to_writer<W: Write>(
     stop: &AtomicBool,
     peak_bits: &AtomicU32,
     last_error: &Mutex<Option<String>>,
+    target_name: Option<&str>,
 ) -> Result<(), String> {
     let _ = wasapi::initialize_mta();
 
-    let mut active = open_default_loopback()?;
+    let mut active = open_loopback_device(target_name)?;
     let mut queue: VecDeque<u8> = VecDeque::with_capacity(48000 * active.bytes_per_frame);
     let mut stream_start = Instant::now();
     let mut frames_sent: u64 = 0;
@@ -226,7 +280,7 @@ fn stream_loopback_to_writer<W: Write>(
                     frames_sent += emit_frames as u64;
                 }
 
-                if let Ok(new_dev) = open_default_loopback() {
+                if let Ok(new_dev) = open_loopback_device(target_name) {
                     active = new_dev;
                     queue.clear();
                     if let Ok(mut g) = last_error.lock() {

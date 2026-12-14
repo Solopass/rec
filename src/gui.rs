@@ -75,7 +75,7 @@ struct RecState {
     proc: Option<FfmpegProcess>,
     active_output: Option<PathBuf>,
     hotkeys: Option<HotkeyListener>,
-    active_hotkeys: (String, String, String, String),
+    active_hotkeys: (String, String, String, String, String),
     wakeup: Arc<dyn Fn() + Send + Sync>,
     main_hwnd: Arc<AtomicIsize>,
     tray: Option<TrayHandle>,
@@ -97,6 +97,7 @@ struct RecState {
     logs: VecDeque<String>,
     status_banner: String,
     audio_devices: Vec<String>,
+    playback_devices: Vec<String>,
     open_windows: Vec<WindowEntry>,
     monitors: Vec<MonitorEntry>,
     media_files: Vec<MediaFile>,
@@ -104,7 +105,7 @@ struct RecState {
     duration_rx: Option<(PathBuf, mpsc::Receiver<Result<f64, String>>)>,
     clip_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     shot_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
-    devices_rx: Option<mpsc::Receiver<Vec<String>>>,
+    devices_rx: Option<mpsc::Receiver<(Vec<String>, Vec<String>)>>,
     pending_clip_at: Option<Instant>,
     library_filter: String,
     trim_target: Option<PathBuf>,
@@ -131,6 +132,7 @@ impl RecApp {
             &cfg.hotkeys.save_clip,
             &cfg.hotkeys.screenshot,
             &cfg.hotkeys.bookmark,
+            &cfg.hotkeys.mute_mic,
             Some(Arc::clone(&wakeup)),
         )
         .ok();
@@ -139,6 +141,7 @@ impl RecApp {
             cfg.hotkeys.save_clip.clone(),
             cfg.hotkeys.screenshot.clone(),
             cfg.hotkeys.bookmark.clone(),
+            cfg.hotkeys.mute_mic.clone(),
         );
         let watch_exes_text = cfg.capture.watch_exes.join(", ");
         let tray =
@@ -163,7 +166,10 @@ impl RecApp {
         let (dev_tx, dev_rx) = mpsc::channel();
         let dev_wake = Arc::clone(&wakeup);
         thread::spawn(move || {
-            let _ = dev_tx.send(ffmpeg::list_dshow_audio_devices());
+            let _ = dev_tx.send((
+                ffmpeg::list_dshow_audio_devices(),
+                crate::audio::list_playback_devices(),
+            ));
             dev_wake();
         });
 
@@ -200,6 +206,7 @@ impl RecApp {
             logs,
             status_banner: String::new(),
             audio_devices: Vec::new(),
+            playback_devices: Vec::new(),
             open_windows,
             monitors,
             media_files: Vec::new(),
@@ -249,6 +256,7 @@ impl RecState {
             self.cfg.hotkeys.save_clip.clone(),
             self.cfg.hotkeys.screenshot.clone(),
             self.cfg.hotkeys.bookmark.clone(),
+            self.cfg.hotkeys.mute_mic.clone(),
         );
         if desired == self.active_hotkeys && self.hotkeys.is_some() {
             return;
@@ -258,6 +266,7 @@ impl RecState {
             ("save_clip", &desired.1),
             ("screenshot", &desired.2),
             ("bookmark", &desired.3),
+            ("mute_mic", &desired.4),
         ] {
             if !spec.trim().is_empty() {
                 if let Err(e) = crate::hotkeys::parse_hotkey(spec) {
@@ -273,6 +282,7 @@ impl RecState {
             &desired.1,
             &desired.2,
             &desired.3,
+            &desired.4,
             Some(Arc::clone(&self.wakeup)),
         ) {
             Ok(hk) => {
@@ -619,7 +629,10 @@ impl RecState {
         let (tx, rx) = mpsc::channel();
         self.devices_rx = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(ffmpeg::list_dshow_audio_devices());
+            let _ = tx.send((
+                ffmpeg::list_dshow_audio_devices(),
+                crate::audio::list_playback_devices(),
+            ));
             wake();
         });
     }
@@ -722,6 +735,19 @@ impl RecState {
                 }
                 HotkeyEvent::Bookmark => {
                     self.add_bookmark();
+                }
+                HotkeyEvent::MuteMic => {
+                    self.cfg.audio.mic_muted = !self.cfg.audio.mic_muted;
+                    let state_str = if self.cfg.audio.mic_muted {
+                        "muted"
+                    } else {
+                        "unmuted"
+                    };
+                    if self.kind == ActiveKind::Idle {
+                        self.log(format!("Mic {state_str}"));
+                    } else {
+                        self.log(format!("Mic {state_str} (applies to next recording)"));
+                    }
                 }
             }
         }
@@ -832,8 +858,9 @@ impl RecState {
 
         if let Some(rx) = &self.devices_rx {
             match rx.try_recv() {
-                Ok(devs) => {
-                    self.audio_devices = devs;
+                Ok((mics, playback)) => {
+                    self.audio_devices = mics;
+                    self.playback_devices = playback;
                     self.devices_rx = None;
                     dirty = true;
                 }
@@ -1633,6 +1660,45 @@ impl RecState {
                     ui.checkbox(&mut self.cfg.audio.desktop_loopback, "");
                     ui.end_row();
 
+                    ui.label("Desktop playback device:");
+                    ui.horizontal(|ui| {
+                        let current = if self.cfg.audio.desktop_device.is_empty() {
+                            "(Windows default)".to_string()
+                        } else {
+                            self.cfg.audio.desktop_device.clone()
+                        };
+                        egui::ComboBox::from_id_salt("desk_picker")
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.cfg.audio.desktop_device,
+                                    String::new(),
+                                    "(Windows default)",
+                                );
+                                for dev in &self.playback_devices {
+                                    ui.selectable_value(
+                                        &mut self.cfg.audio.desktop_device,
+                                        dev.clone(),
+                                        dev,
+                                    );
+                                }
+                            });
+                        if ui
+                            .add_enabled(self.devices_rx.is_none(), egui::Button::new("Refresh"))
+                            .clicked()
+                        {
+                            self.refresh_audio_devices_async();
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Desktop gain (dB):");
+                    ui.add(egui::Slider::new(
+                        &mut self.cfg.audio.desktop_gain_db,
+                        -20.0..=20.0,
+                    ));
+                    ui.end_row();
+
                     ui.label("Separate MKV tracks:");
                     ui.checkbox(&mut self.cfg.audio.separate_tracks, "");
                     ui.end_row();
@@ -1679,6 +1745,14 @@ impl RecState {
 
                     ui.label("Mic noise suppression:");
                     ui.checkbox(&mut self.cfg.audio.mic_denoise, "");
+                    ui.end_row();
+
+                    ui.label("Speaker bleed gate (agate):");
+                    ui.checkbox(&mut self.cfg.audio.mic_speaker_gate, "");
+                    ui.end_row();
+
+                    ui.label("Mute mic:");
+                    ui.checkbox(&mut self.cfg.audio.mic_muted, "");
                     ui.end_row();
 
                     ui.label("Mic gain (dB):");
@@ -1822,6 +1896,10 @@ impl RecState {
 
                     ui.label("Bookmark hotkey:");
                     ui.text_edit_singleline(&mut self.cfg.hotkeys.bookmark);
+                    ui.end_row();
+
+                    ui.label("Mute mic hotkey:");
+                    ui.text_edit_singleline(&mut self.cfg.hotkeys.mute_mic);
                     ui.end_row();
                 });
             });

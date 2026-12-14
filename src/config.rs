@@ -78,11 +78,15 @@ pub struct VideoConfig {
 pub struct AudioConfig {
     pub enabled: bool,
     pub desktop_loopback: bool,
+    pub desktop_device: String,
+    pub desktop_gain_db: f32,
     pub separate_tracks: bool,
     pub mix_limiter: bool,
     pub device: String,
     pub bitrate: String,
     pub mic_denoise: bool,
+    pub mic_speaker_gate: bool,
+    pub mic_muted: bool,
     pub mic_gain_db: f32,
 }
 
@@ -125,6 +129,7 @@ pub struct HotkeysConfig {
     pub save_clip: String,
     pub screenshot: String,
     pub bookmark: String,
+    pub mute_mic: String,
 }
 
 impl Default for Config {
@@ -186,11 +191,15 @@ impl Default for AudioConfig {
         Self {
             enabled: false,
             desktop_loopback: true,
+            desktop_device: String::new(),
+            desktop_gain_db: 0.0,
             separate_tracks: true,
             mix_limiter: true,
             device: String::new(),
             bitrate: "192k".into(),
             mic_denoise: false,
+            mic_speaker_gate: false,
+            mic_muted: false,
             mic_gain_db: 0.0,
         }
     }
@@ -239,6 +248,7 @@ impl Default for HotkeysConfig {
             save_clip: "Ctrl+Shift+C".into(),
             screenshot: "Ctrl+Shift+S".into(),
             bookmark: "Ctrl+Shift+B".into(),
+            mute_mic: "Ctrl+Shift+M".into(),
         }
     }
 }

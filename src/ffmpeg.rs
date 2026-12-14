@@ -72,7 +72,13 @@ impl FfmpegProcess {
         validate_capture_config(&cfg.capture)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let loopback = if cfg.audio.enabled && cfg.audio.desktop_loopback {
-            Some(LoopbackPipe::start().map_err(|e| io::Error::other(e))?)
+            let dev = cfg.audio.desktop_device.trim();
+            let target = if dev.is_empty() {
+                None
+            } else {
+                Some(dev.to_string())
+            };
+            Some(LoopbackPipe::start_for_device(target).map_err(|e| io::Error::other(e))?)
         } else {
             None
         };
@@ -258,7 +264,7 @@ pub fn build_args_with_pipe(
 
     let filter = build_capture_filter(&cfg.capture);
     let has_loopback = cfg.audio.enabled && loopback_pipe.is_some();
-    let has_mic = cfg.audio.enabled && !cfg.audio.device.trim().is_empty();
+    let has_mic = cfg.audio.enabled && !cfg.audio.mic_muted && !cfg.audio.device.trim().is_empty();
     let has_audio = has_loopback || has_mic;
     let separate = has_loopback
         && has_mic
@@ -294,9 +300,17 @@ pub fn build_args_with_pipe(
     }
 
     let mut filter_parts = vec![format!("{filter}[v]")];
+    let mut desk_filters = Vec::new();
+    if has_loopback && cfg.audio.desktop_gain_db.abs() > 0.05 {
+        desk_filters.push(format!("volume={:.1}dB", cfg.audio.desktop_gain_db));
+    }
+
     let mut mic_filters = Vec::new();
     if cfg.audio.mic_denoise {
         mic_filters.push("afftdn=nf=-25".to_string());
+    }
+    if cfg.audio.mic_speaker_gate {
+        mic_filters.push("agate=threshold=0.015:ratio=6:attack=10:release=200".to_string());
     }
     if cfg.audio.mic_gain_db.abs() > 0.05 {
         mic_filters.push(format!("volume={:.1}dB", cfg.audio.mic_gain_db));
@@ -304,6 +318,14 @@ pub fn build_args_with_pipe(
     if separate {
         mic_filters.push("aresample=48000:async=1:first_pts=0".to_string());
     }
+
+    let has_desk_filters = !desk_filters.is_empty();
+    let desk_map = if has_loopback && has_desk_filters && !(has_mic && !separate) {
+        filter_parts.push(format!("[0:a]{}[desk]", desk_filters.join(",")));
+        "[desk]"
+    } else {
+        "0:a"
+    };
 
     let mic_input = if has_loopback { "1:a" } else { "0:a" };
     let (mic_filter_in, mic_map) = if has_mic && !mic_filters.is_empty() {
@@ -319,8 +341,11 @@ pub fn build_args_with_pipe(
         } else {
             ""
         };
+        let mut a0_chain = desk_filters;
+        a0_chain.push("aresample=48000:async=1:first_pts=0".to_string());
         filter_parts.push(format!(
-            "[0:a]aresample=48000:async=1:first_pts=0[a0];{mic_filter_in}aresample=48000:async=1:first_pts=0[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{limiter}[a]"
+            "[0:a]{}[a0];{mic_filter_in}aresample=48000:async=1:first_pts=0[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0:normalize=0{limiter}[a]",
+            a0_chain.join(",")
         ));
     }
 
@@ -330,11 +355,18 @@ pub fn build_args_with_pipe(
     args.push("-map".into());
     args.push("[v]".into());
     if separate {
-        args.extend(["-map".into(), "0:a".into(), "-map".into(), mic_map.into()]);
+        args.extend([
+            "-map".into(),
+            desk_map.into(),
+            "-map".into(),
+            mic_map.into(),
+        ]);
     } else if has_loopback && has_mic {
         args.extend(["-map".into(), "[a]".into()]);
     } else if has_mic && !mic_filters.is_empty() {
         args.extend(["-map".into(), "[mic]".into()]);
+    } else if has_loopback && has_desk_filters {
+        args.extend(["-map".into(), "[desk]".into()]);
     } else if has_audio {
         args.extend(["-map".into(), "0:a".into()]);
     }
@@ -886,5 +918,27 @@ mod tests {
         );
         let joined = args.join(" ");
         assert!(joined.contains("-max_b_frames 0 -bf 0"));
+    }
+
+    #[test]
+    fn desktop_gain_and_speaker_gate_filters_applied() {
+        let mut cfg = Config::default();
+        cfg.audio.enabled = true;
+        cfg.audio.desktop_loopback = true;
+        cfg.audio.desktop_gain_db = -3.0;
+        cfg.audio.separate_tracks = true;
+        cfg.audio.device = "USB Mic".into();
+        cfg.audio.mic_speaker_gate = true;
+        let args = build_args_with_pipe(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("recordings/gate.mkv"),
+            },
+            Some("tcp://127.0.0.1:9999"),
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("[0:a]volume=-3.0dB[desk]"));
+        assert!(joined.contains("[1:a]agate=threshold=0.015:ratio=6:attack=10:release=200"));
+        assert!(joined.contains("-map [v] -map [desk] -map [mic]"));
     }
 }

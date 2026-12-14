@@ -35,11 +35,15 @@ preanalysis = false        # experimental with vsrc_amf bgr0 surfaces
 [audio]
 enabled = false            # set true to record audio
 desktop_loopback = true    # capture system/game audio via Windows WASAPI loopback
+desktop_device = ""        # empty = Windows default playback device
+desktop_gain_db = 0.0      # desktop audio gain in dB (-20.0 to +20.0)
 separate_tracks = true     # MKV: Track 1 = desktop, Track 2 = mic (false = mix together)
 mix_limiter = true         # apply soft limiter when mixing desktop + mic
 device = ""                # optional dshow mic name (run `rec devices` to list)
 bitrate = "192k"
 mic_denoise = false        # apply FFmpeg afftdn noise suppression to mic
+mic_speaker_gate = false   # noise gate to reduce speaker bleed into mic when idle
+mic_muted = false          # mute mic input
 mic_gain_db = 0.0          # mic gain adjustment in dB (-20.0 to +20.0)
 
 [output]
@@ -73,3 +77,4 @@ start_stop = "Ctrl+Shift+R"
 save_clip = "Ctrl+Shift+C"
 screenshot = "Ctrl+Shift+S"
 bookmark = "Ctrl+Shift+B"
+mute_mic = "Ctrl+Shift+M"

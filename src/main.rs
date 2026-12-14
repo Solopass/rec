@@ -287,6 +287,7 @@ fn run_record(
         &cfg.hotkeys.save_clip,
         &cfg.hotkeys.screenshot,
         &cfg.hotkeys.bookmark,
+        &cfg.hotkeys.mute_mic,
     )
     .ok();
     if let Some(hk) = &hotkeys {
@@ -345,6 +346,7 @@ fn run_record(
                             Err(e) => eprintln!("\nbookmark failed: {e}"),
                         }
                     }
+                    HotkeyEvent::MuteMic => {}
                     HotkeyEvent::SaveClip => {
                         let delay = cfg.output.post_clip_seconds;
                         if delay == 0 {
@@ -454,6 +456,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         &cfg.hotkeys.save_clip,
         &cfg.hotkeys.screenshot,
         &cfg.hotkeys.bookmark,
+        &cfg.hotkeys.mute_mic,
     )?;
     for w in &hotkeys.warnings {
         eprintln!("hotkey warning: {w}");
@@ -543,7 +546,7 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                     Ok(path) => println!("\nsaved screenshot -> {}", path.display()),
                     Err(e) => eprintln!("\nscreenshot failed: {e}"),
                 },
-                HotkeyEvent::Bookmark => {}
+                HotkeyEvent::Bookmark | HotkeyEvent::MuteMic => {}
             }
         }
         if let Some(deadline) = pending_clip_at {
@@ -631,6 +634,7 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         &cfg.hotkeys.save_clip,
         &cfg.hotkeys.screenshot,
         &cfg.hotkeys.bookmark,
+        &cfg.hotkeys.mute_mic,
     )?;
     for w in &hotkeys.warnings {
         eprintln!("hotkey warning: {w}");
@@ -696,6 +700,7 @@ fn run_watch(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
                         }
                     }
                 }
+                HotkeyEvent::MuteMic => {}
                 HotkeyEvent::SaveClip => {
                     if active.is_some() {
                         let delay = cfg.output.post_clip_seconds;
