@@ -7,6 +7,8 @@ pub struct WindowEntry {
 #[derive(Debug, Clone)]
 pub struct MonitorEntry {
     pub index: u32,
+    pub left: i32,
+    pub top: i32,
     pub width: i32,
     pub height: i32,
     pub is_primary: bool,
@@ -40,14 +42,53 @@ impl WindowEntry {
     }
 }
 
+/// Query the full executable path for `pid`, growing the buffer on `ERROR_INSUFFICIENT_BUFFER`.
+#[cfg(windows)]
+fn query_process_image_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+
+    unsafe {
+        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc_handle.is_null() {
+            return None;
+        }
+
+        let mut buf_len = 512usize;
+        let result = loop {
+            let mut path_buf = vec![0u16; buf_len];
+            let mut size = path_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut size);
+            if ok != 0 {
+                let len = size as usize;
+                if len > 0 && len <= path_buf.len() {
+                    break Some(String::from_utf16_lossy(&path_buf[..len]));
+                }
+                break None;
+            }
+            if GetLastError() == ERROR_INSUFFICIENT_BUFFER && buf_len < 32_768 {
+                buf_len = (buf_len * 2).min(32_768);
+                continue;
+            }
+            break None;
+        };
+
+        CloseHandle(proc_handle);
+        result
+    }
+}
+
 /// Enumerate visible top-level windows on Windows for the `gfxcapture` picker.
 #[cfg(windows)]
 pub fn list_visible_windows() -> Vec<WindowEntry> {
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
@@ -86,24 +127,9 @@ pub fn list_visible_windows() -> Vec<WindowEntry> {
 
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == 0 {
+            let Some(full) = query_process_image_path(pid) else {
                 return 1;
-            }
-
-            let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if proc_handle.is_null() {
-                return 1;
-            }
-
-            let mut path_buf = vec![0u16; 512];
-            let mut size = path_buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut size);
-            CloseHandle(proc_handle);
-            if ok == 0 || size == 0 {
-                return 1;
-            }
-
-            let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+            };
             let exe = Path::new(&full)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -124,7 +150,7 @@ pub fn list_visible_windows() -> Vec<WindowEntry> {
         let ptr = &mut out as *mut Vec<WindowEntry> as LPARAM;
         EnumWindows(Some(enum_proc), ptr);
     }
-    out.sort_by(|a, b| a.exe.to_lowercase().cmp(&b.exe.to_lowercase()));
+    out.sort_by_key(|a| a.exe.to_lowercase());
     out
 }
 
@@ -133,9 +159,68 @@ pub fn list_visible_windows() -> Vec<WindowEntry> {
     Vec::new()
 }
 
-/// Enumerate connected display monitors on Windows in `vsrc_amf`/`gfxcapture` index order.
+/// Enumerate connected display monitors on Windows in DXGI adapter/output index order
+/// (matching `vsrc_amf` / `gfxcapture`), falling back to GDI `EnumDisplayMonitors`.
 #[cfg(windows)]
 pub fn list_monitors() -> Vec<MonitorEntry> {
+    let dxgi = list_monitors_dxgi();
+    if !dxgi.is_empty() {
+        return dxgi;
+    }
+    list_monitors_gdi()
+}
+
+#[cfg(windows)]
+fn list_monitors_dxgi() -> Vec<MonitorEntry> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+
+    let mut out = Vec::new();
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return out;
+    };
+
+    let mut adapter_idx = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+        adapter_idx += 1;
+        if let Ok(desc1) = unsafe { adapter.GetDesc1() }
+            && (desc1.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+        {
+            continue;
+        }
+        let mut output_idx = 0u32;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(output_idx) } {
+            output_idx += 1;
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let r = desc.DesktopCoordinates;
+            let end = desc
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.DeviceName.len());
+            let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+            out.push(MonitorEntry {
+                index: out.len() as u32,
+                left: r.left,
+                top: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+                is_primary: r.left == 0 && r.top == 0,
+                name,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn list_monitors_gdi() -> Vec<MonitorEntry> {
     use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -163,6 +248,8 @@ pub fn list_monitors() -> Vec<MonitorEntry> {
                 let name = String::from_utf16_lossy(&info.szDevice[..end]);
                 list.push(MonitorEntry {
                     index: list.len() as u32,
+                    left: r.left,
+                    top: r.top,
                     width: r.right - r.left,
                     height: r.bottom - r.top,
                     is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
@@ -186,15 +273,33 @@ pub fn list_monitors() -> Vec<MonitorEntry> {
     Vec::new()
 }
 
+/// Return the PID of the current foreground window on Windows, if any.
+#[cfg(windows)]
+pub fn foreground_window_pid() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        (pid != 0).then_some(pid)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window_pid() -> Option<u32> {
+    None
+}
+
 /// Return a sanitized lowercase executable stem for the current foreground window,
 /// ignoring `rec` and `explorer`.
 #[cfg(windows)]
 pub fn foreground_app_slug() -> Option<String> {
     use std::path::Path;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
     };
@@ -206,21 +311,7 @@ pub fn foreground_app_slug() -> Option<String> {
         }
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
-        }
-        let proc_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if proc_handle.is_null() {
-            return None;
-        }
-        let mut path_buf = vec![0u16; 512];
-        let mut size = path_buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(proc_handle, 0, path_buf.as_mut_ptr(), &mut size);
-        CloseHandle(proc_handle);
-        if ok == 0 || size == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+        let full = query_process_image_path(pid)?;
         let stem = Path::new(&full)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -229,9 +320,52 @@ pub fn foreground_app_slug() -> Option<String> {
     }
 }
 
+pub fn foreground_process_pid() -> Option<u32> {
+    foreground_window_pid()
+}
+
+/// Return the executable filename (e.g. `"cs2.exe"`) for the current foreground window,
+/// ignoring `rec` and `explorer`.
+#[cfg(windows)]
+pub fn foreground_process_exe() -> Option<String> {
+    use std::path::Path;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let full = query_process_image_path(pid)?;
+        let file = Path::new(&full).file_name()?.to_str()?.trim();
+        let lower = file.to_ascii_lowercase();
+        if file.is_empty() || lower == "rec.exe" || lower == "explorer.exe" {
+            None
+        } else {
+            Some(file.to_string())
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_process_exe() -> Option<String> {
+    None
+}
+
 #[cfg(not(windows))]
 pub fn foreground_app_slug() -> Option<String> {
     None
+}
+
+fn is_windows_reserved_name(s: &str) -> bool {
+    matches!(s, "con" | "prn" | "aux" | "nul")
+        || (s.len() == 4
+            && (s.starts_with("com") || s.starts_with("lpt"))
+            && matches!(s.as_bytes()[3], b'1'..=b'9'))
 }
 
 fn sanitize_app_slug(stem: &str) -> Option<String> {
@@ -250,7 +384,10 @@ fn sanitize_app_slug(stem: &str) -> Option<String> {
         })
         .collect();
     let trimmed = clean.trim_matches(['_', '-']);
-    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+    if trimmed.is_empty()
+        || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+        || is_windows_reserved_name(trimmed)
+    {
         None
     } else {
         Some(trimmed.to_string())
@@ -278,5 +415,15 @@ mod tests {
             sanitize_app_slug("  Baldur's Gate 3  "),
             Some("baldur_s_gate_3".into())
         );
+    }
+
+    #[test]
+    fn sanitize_app_slug_rejects_windows_reserved_names() {
+        assert_eq!(sanitize_app_slug("aux"), None);
+        assert_eq!(sanitize_app_slug("CON"), None);
+        assert_eq!(sanitize_app_slug("nul"), None);
+        assert_eq!(sanitize_app_slug("prn"), None);
+        assert_eq!(sanitize_app_slug("com1"), None);
+        assert_eq!(sanitize_app_slug("LPT9"), None);
     }
 }

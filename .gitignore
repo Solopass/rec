@@ -2,6 +2,9 @@
 recordings/
 replay_buffer/
 clips/
+screenshots/
+profiles/
 *.mkv
 *.mp4
 *.log
+library_cache.toml

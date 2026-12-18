@@ -10,7 +10,9 @@ impl SingleInstance {
     pub fn acquire(mutex_name: &str, tray_class: &str) -> Result<Option<Self>, String> {
         use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_APP,
+        };
 
         const WM_SHOW_EXISTING: u32 = WM_APP + 2;
 
@@ -32,6 +34,11 @@ impl SingleInstance {
                         .collect();
                     let hwnd = FindWindowW(wide_class.as_ptr(), std::ptr::null());
                     if !hwnd.is_null() {
+                        let mut pid: u32 = 0;
+                        GetWindowThreadProcessId(hwnd, &mut pid);
+                        if pid != 0 {
+                            AllowSetForegroundWindow(pid);
+                        }
                         PostMessageW(hwnd, WM_SHOW_EXISTING, 0, 0);
                     }
                 }
@@ -64,9 +71,10 @@ impl SingleInstance {
 /// Register or remove `rec` in HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
 #[cfg(windows)]
 pub fn set_run_at_startup(enabled: bool, config_path: &std::path::Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
-        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-        RegSetValueExW,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
     };
 
     let cmd_str = if enabled {
@@ -94,15 +102,40 @@ pub fn set_run_at_startup(enabled: bool, config_path: &std::path::Path) -> Resul
 
     unsafe {
         let mut hkey = std::ptr::null_mut();
-        let status = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
+        let status = if enabled {
+            let mut disposition = 0u32;
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disposition,
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if !enabled && status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
         if status != 0 {
-            return Err(format!("RegOpenKeyExW failed (win32 {status})"));
+            return Err(format!(
+                "{} failed (win32 {status})",
+                if enabled {
+                    "RegCreateKeyExW"
+                } else {
+                    "RegOpenKeyExW"
+                }
+            ));
         }
 
         let res = if let Some(cmd) = cmd_str {

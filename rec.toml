@@ -1,50 +1,71 @@
-# rec configuration — AMD RX 9070 XT (RDNA 4 / AMF)
+[ui]
+nav_expanded = false
+log_open = false
+scale = 1.0
+compact = false
+light_mode = false
+accent = "crimson"
+show_sparklines = true
+confirm_delete = true
+title_stats = true
+hud_enabled = false
+hud_corner = "top_right"
+hud_opacity = 0.85
+hud_monitor_index = 0
+hud_show_when_idle = false
 
 [capture]
-mode = "desktop"           # "desktop" | "window"
-monitor_index = 0          # 0-based monitor index for desktop mode
-capture_mode = "keep_framerate" # "keep_framerate" | "wait_for_present" | "get_current"
-window_exe = ""            # regex for window mode, e.g. "^game\\.exe$"
-window_title = ""          # optional regex for window title
+mode = "window"
+monitor_index = 0
+capture_mode = "keep_framerate"
+window_exe = '(?i)^ttydrecomp\.exe$'
+window_title = ""
 capture_cursor = true
 framerate = 60
-hdr_tonemap = false        # enable if recording a Windows HDR desktop
-watch_exes = []            # e.g. ["cs2.exe", "deadlock.exe"] to auto-arm replay buffer
+hdr_tonemap = false
+hdr_passthrough = false
+watch_exes = []
+profile_rules = []
 
 [video]
-codec = "av1_amf"          # "av1_amf" | "hevc_amf" | "h264_amf"
-rate_control = "cqp"       # "cqp" | "vbr_peak" | "cbr"
-# Note: av1_amf uses 0-255 QP scale (90-110 is ~high quality; 18 is near-lossless).
-# hevc_amf / h264_amf use 0-51 QP scale.
-qp_i = 90
-qp_p = 100
-qp_b = 110
-bitrate = "6M"             # used when rate_control = "vbr_peak" or "cbr"
+codec = "av1_amf"
+rate_control = "cqp"
+qp_i = 85
+qp_p = 95
+qp_b = 105
+bitrate = "6M"
 max_bitrate = "10M"
 bufsize = "10M"
-gop = 600                  # keyframe interval (frames)
-b_frames = 3               # max_b_frames (0-3)
-bf_pattern = 2             # B-picture pattern (0-3)
-aq_mode = "caq"            # "none" | "caq"
-pa_paq_mode = "caq"        # "none" | "caq"
-pa_taq_mode = 2            # 0 (none) | 1 | 2 (gaming)
+gop = 600
+b_frames = 3
+bf_pattern = 2
+aq_mode = "caq"
+pa_paq_mode = "caq"
+pa_taq_mode = 2
 high_motion_boost = true
-preencode = false          # only supported in VBR/CBR modes (disabled automatically in CQP)
-preanalysis = false        # experimental with vsrc_amf bgr0 surfaces
+preencode = false
+preanalysis = false
 
 [audio]
-enabled = false            # set true to record audio
-desktop_loopback = true    # capture system/game audio via Windows WASAPI loopback
-desktop_device = ""        # empty = Windows default playback device
-desktop_gain_db = 0.0      # desktop audio gain in dB (-20.0 to +20.0)
-separate_tracks = true     # MKV: Track 1 = desktop, Track 2 = mic (false = mix together)
-mix_limiter = true         # apply soft limiter when mixing desktop + mic
-device = ""                # optional dshow mic name (run `rec devices` to list)
+enabled = true
+desktop_loopback = true
+desktop_device = ""
+desktop_mode = "include_process"
+desktop_target_exe = "ttydrecomp.exe"
+desktop_gain_db = 0.0
+separate_tracks = true
+mix_limiter = true
+device = "Microphone (2- USB PnP Sound Device)"
 bitrate = "192k"
-mic_denoise = false        # apply FFmpeg afftdn noise suppression to mic
-mic_speaker_gate = false   # noise gate to reduce speaker bleed into mic when idle
-mic_muted = false          # mute mic input
-mic_gain_db = 0.0          # mic gain adjustment in dB (-20.0 to +20.0)
+mic_denoise = false
+mic_speaker_gate = false
+mic_aec = false
+mic_mono = true
+mic_gate_db = -80.0
+mic_muted = true
+mic_gain_db = 0.0
+mic_key_mode = "toggle"
+ptt_release_delay_ms = 250
 
 [output]
 record_dir = "recordings"
@@ -53,17 +74,20 @@ clip_dir = "clips"
 screenshot_dir = "screenshots"
 replay_buffer_seconds = 30
 replay_segment_seconds = 5
-post_clip_seconds = 0      # extra seconds to capture after pressing Save Clip
-auto_name_by_app = true    # prefix recordings/clips with foreground app name
-auto_folder_by_app = false # organize recordings/clips into per-app subfolders
-start_with_windows = false # launch minimized on Windows login
-audio_cues = true          # subtle beep on start/stop/clip save
-visual_toast = false       # show Windows tray notification on start/stop/clip
-start_minimized = false    # start GUI hidden in the system tray
-max_storage_gb = 0.0       # 0 = unlimited; >0 prunes oldest recordings/clips
+post_clip_seconds = 0
+auto_name_by_app = true
+auto_folder_by_app = false
+start_with_windows = false
+audio_cues = true
+visual_toast = false
+start_minimized = false
+max_storage_gb = 0.0
+low_disk_warning_gb = 5.0
+media_player = ""
+auto_copy_compressed = false
 
 [stream]
-codec = "h264_amf"         # standard RTMP uses h264_amf; use av1_amf for Enhanced RTMP
+codec = "h264_amf"
 rtmp_url = "rtmp://a.twitch.tv/app/"
 key = ""
 gop = 120
@@ -71,6 +95,8 @@ bitrate = "6M"
 max_bitrate = "10M"
 bufsize = "10M"
 audio_bitrate = "128k"
+output_resolution = ""
+output_fps = 0
 
 [hotkeys]
 start_stop = "Ctrl+Shift+R"
@@ -78,3 +104,5 @@ save_clip = "Ctrl+Shift+C"
 screenshot = "Ctrl+Shift+S"
 bookmark = "Ctrl+Shift+B"
 mute_mic = "Ctrl+Shift+M"
+toggle_replay = ""
+ptt = ""

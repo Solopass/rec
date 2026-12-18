@@ -11,6 +11,7 @@ pub enum HotkeyEvent {
     Screenshot,
     Bookmark,
     MuteMic,
+    ToggleReplay,
 }
 
 pub struct HotkeyListener {
@@ -19,6 +20,25 @@ pub struct HotkeyListener {
     #[cfg(windows)]
     thread_id: u32,
     handle: Option<JoinHandle<()>>,
+}
+
+/// Format a canonical hotkey spec string (e.g. `"Ctrl+Shift+R"`).
+pub fn format_hotkey(ctrl: bool, shift: bool, alt: bool, win: bool, key_name: &str) -> String {
+    let mut parts = Vec::with_capacity(5);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if win {
+        parts.push("Win");
+    }
+    parts.push(key_name);
+    parts.join("+")
 }
 
 /// Parse a hotkey string like "Ctrl+Shift+R" into (Win32 modifiers, virtual key code).
@@ -35,7 +55,7 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
     for raw in spec.split('+') {
         let part = raw.trim();
         if part.is_empty() {
-            continue;
+            return Err(format!("empty token in hotkey '{spec}'"));
         }
         match part.to_ascii_lowercase().as_str() {
             "ctrl" | "control" => mods |= MOD_CONTROL,
@@ -64,19 +84,17 @@ fn parse_vk(key: &str) -> Result<u32, String> {
             return Ok(ch as u32);
         }
     }
-    if let Some(num) = upper.strip_prefix('F') {
-        if let Ok(n) = num.parse::<u32>() {
-            if (1..=24).contains(&n) {
-                return Ok(0x70 + (n - 1)); // VK_F1 = 0x70
-            }
-        }
+    if let Some(num) = upper.strip_prefix('F')
+        && let Ok(n) = num.parse::<u32>()
+        && (1..=24).contains(&n)
+    {
+        return Ok(0x70 + (n - 1)); // VK_F1 = 0x70
     }
-    if let Some(num) = upper.strip_prefix("NUMPAD") {
-        if let Ok(n) = num.parse::<u32>() {
-            if n <= 9 {
-                return Ok(0x60 + n); // VK_NUMPAD0 = 0x60
-            }
-        }
+    if let Some(num) = upper.strip_prefix("NUMPAD")
+        && let Ok(n) = num.parse::<u32>()
+        && n <= 9
+    {
+        return Ok(0x60 + n); // VK_NUMPAD0 = 0x60
     }
     match upper.as_str() {
         "SPACE" => Ok(0x20),
@@ -109,6 +127,124 @@ fn parse_vk(key: &str) -> Result<u32, String> {
     }
 }
 
+/// Parse a single hold-key / mouse-button spec for Push-to-Talk or Push-to-Mute.
+/// Supports all `parse_vk` keys plus `Mouse3`/`Mouse4`/`Mouse5`, `CapsLock`, and left/right modifiers.
+pub fn parse_hold_key(spec: &str) -> Result<u32, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty key".into());
+    }
+    if trimmed.contains('+') {
+        return Err(format!(
+            "hold key '{spec}' must be a single key or mouse button (no '+')"
+        ));
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "MOUSE3" | "MIDDLEMOUSE" | "MBUTTON" => Ok(0x04),
+        "MOUSE4" | "XBUTTON1" => Ok(0x05),
+        "MOUSE5" | "XBUTTON2" => Ok(0x06),
+        "CAPSLOCK" | "CAPS" | "CAPITAL" => Ok(0x14),
+        "SHIFT" => Ok(0x10),
+        "LEFTSHIFT" | "LSHIFT" => Ok(0xA0),
+        "RIGHTSHIFT" | "RSHIFT" => Ok(0xA1),
+        "CTRL" | "CONTROL" => Ok(0x11),
+        "LEFTCTRL" | "LCTRL" => Ok(0xA2),
+        "RIGHTCTRL" | "RCTRL" => Ok(0xA3),
+        "ALT" => Ok(0x12),
+        "LEFTALT" | "LALT" => Ok(0xA4),
+        "RIGHTALT" | "RALT" => Ok(0xA5),
+        _ => parse_vk(trimmed),
+    }
+}
+
+/// Non-blocking check of whether virtual key `vk` is currently held down.
+#[cfg(windows)]
+pub fn is_vk_pressed(vk: u32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if vk == 0 {
+        return false;
+    }
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_vk_pressed(_vk: u32) -> bool {
+    false
+}
+
+/// Pure state-machine tracker for Push-to-Talk and Push-to-Mute with release delay.
+#[derive(Debug, Default)]
+pub struct PttTracker {
+    was_pressed: bool,
+    release_deadline: Option<std::time::Instant>,
+    last_mode: Option<crate::config::MicKeyMode>,
+}
+
+impl PttTracker {
+    pub fn reset(&mut self) {
+        self.was_pressed = false;
+        self.release_deadline = None;
+        self.last_mode = None;
+    }
+
+    /// Evaluate one polling step and return `Some(muted)` when PTT/PTM owns mic mute state,
+    /// or `None` when in `Toggle` mode.
+    pub fn evaluate(
+        &mut self,
+        mode: crate::config::MicKeyMode,
+        pressed: bool,
+        release_delay: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Option<bool> {
+        use crate::config::MicKeyMode;
+        if mode == MicKeyMode::Toggle {
+            self.reset();
+            return None;
+        }
+        if self.last_mode != Some(mode) {
+            self.reset();
+            self.last_mode = Some(mode);
+        }
+        let active_muted = match mode {
+            MicKeyMode::PushToTalk => false,
+            MicKeyMode::PushToMute => true,
+            MicKeyMode::Toggle => unreachable!(),
+        };
+        let idle_muted = !active_muted;
+
+        let hold_active = if pressed {
+            self.was_pressed = true;
+            self.release_deadline = None;
+            true
+        } else if self.was_pressed {
+            self.was_pressed = false;
+            if release_delay.is_zero() {
+                self.release_deadline = None;
+                false
+            } else {
+                let capped = release_delay.min(std::time::Duration::from_secs(60));
+                self.release_deadline = now.checked_add(capped);
+                self.release_deadline.is_some()
+            }
+        } else if let Some(deadline) = self.release_deadline {
+            if now >= deadline {
+                self.release_deadline = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        Some(if hold_active {
+            active_muted
+        } else {
+            idle_muted
+        })
+    }
+}
+
 #[cfg(windows)]
 impl HotkeyListener {
     pub fn start(
@@ -118,7 +254,9 @@ impl HotkeyListener {
         bookmark: &str,
         mute_mic: &str,
     ) -> Result<Self, String> {
-        Self::start_with_wakeup(start_stop, save_clip, screenshot, bookmark, mute_mic, None)
+        Self::start_with_wakeup(
+            start_stop, save_clip, screenshot, bookmark, mute_mic, "", None,
+        )
     }
 
     pub fn start_with_wakeup(
@@ -127,6 +265,7 @@ impl HotkeyListener {
         screenshot: &str,
         bookmark: &str,
         mute_mic: &str,
+        toggle_replay: &str,
         wakeup: Option<Wakeup>,
     ) -> Result<Self, String> {
         use std::sync::mpsc::channel;
@@ -142,6 +281,7 @@ impl HotkeyListener {
             (3i32, "screenshot", screenshot),
             (4i32, "bookmark", bookmark),
             (5i32, "mute_mic", mute_mic),
+            (6i32, "toggle_replay", toggle_replay),
         ];
 
         let mut warnings = Vec::new();
@@ -184,6 +324,7 @@ impl HotkeyListener {
                         3 => Some(HotkeyEvent::Screenshot),
                         4 => Some(HotkeyEvent::Bookmark),
                         5 => Some(HotkeyEvent::MuteMic),
+                        6 => Some(HotkeyEvent::ToggleReplay),
                         _ => None,
                     };
                     if let Some(ev) = ev {
@@ -244,6 +385,7 @@ impl HotkeyListener {
             _screenshot,
             _bookmark,
             _mute_mic,
+            "",
             None,
         )
     }
@@ -254,6 +396,7 @@ impl HotkeyListener {
         _screenshot: &str,
         _bookmark: &str,
         _mute_mic: &str,
+        _toggle_replay: &str,
         _wakeup: Option<Wakeup>,
     ) -> Result<Self, String> {
         let (_tx, rx) = mpsc::channel();
@@ -286,6 +429,9 @@ mod tests {
     #[test]
     fn rejects_typo_or_multi_key_hotkey() {
         assert!(parse_hotkey("Ctrl+Shfit+R").is_err());
+        assert!(parse_hotkey("Ctrl++R").is_err());
+        assert!(parse_hotkey("+F9").is_err());
+        assert!(parse_hotkey("Ctrl+").is_err());
     }
 
     #[test]
@@ -297,5 +443,166 @@ mod tests {
         let (m2, vk2) = parse_hotkey("Alt+Numpad1").unwrap();
         assert_eq!(m2, 0x4000 | 0x0001);
         assert_eq!(vk2, 0x61);
+    }
+
+    #[test]
+    fn parses_hold_keys_and_evaluates_ptt_and_ptm_with_release_delay() {
+        use crate::config::MicKeyMode;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(parse_hold_key("Mouse4").unwrap(), 0x05);
+        assert_eq!(parse_hold_key("Mouse5").unwrap(), 0x06);
+        assert_eq!(parse_hold_key("CapsLock").unwrap(), 0x14);
+        assert_eq!(parse_hold_key("LeftAlt").unwrap(), 0xA4);
+        assert_eq!(parse_hold_key("V").unwrap(), b'V' as u32);
+        assert!(parse_hold_key("").is_err());
+        assert!(parse_hold_key("Ctrl+V").is_err());
+
+        let mut tracker = PttTracker::default();
+        let t0 = Instant::now();
+        let delay = Duration::from_millis(250);
+
+        // Toggle mode yields None.
+        assert_eq!(tracker.evaluate(MicKeyMode::Toggle, true, delay, t0), None);
+
+        // Push-to-Talk: idle -> muted, pressed -> unmuted, released -> unmuted until delay expires.
+        assert_eq!(
+            tracker.evaluate(MicKeyMode::PushToTalk, false, delay, t0),
+            Some(true)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToTalk,
+                true,
+                delay,
+                t0 + Duration::from_millis(50)
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToTalk,
+                false,
+                delay,
+                t0 + Duration::from_millis(100)
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToTalk,
+                false,
+                delay,
+                t0 + Duration::from_millis(349)
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToTalk,
+                false,
+                delay,
+                t0 + Duration::from_millis(350)
+            ),
+            Some(true)
+        );
+
+        // Push-to-Mute: idle -> unmuted, pressed -> muted, released -> muted until delay expires.
+        tracker.reset();
+        assert_eq!(
+            tracker.evaluate(MicKeyMode::PushToMute, false, delay, t0),
+            Some(false)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToMute,
+                true,
+                delay,
+                t0 + Duration::from_millis(10)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToMute,
+                false,
+                delay,
+                t0 + Duration::from_millis(20)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToMute,
+                false,
+                delay,
+                t0 + Duration::from_millis(270)
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn ptt_tracker_resets_when_switching_between_ptt_and_ptm() {
+        use crate::config::MicKeyMode;
+        use std::time::{Duration, Instant};
+
+        let mut tracker = PttTracker::default();
+        let t0 = Instant::now();
+        let delay = Duration::from_millis(250);
+
+        // Hold & release in PushToTalk -> sets release_deadline to t0 + 260ms.
+        assert_eq!(
+            tracker.evaluate(MicKeyMode::PushToTalk, true, delay, t0),
+            Some(false)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToTalk,
+                false,
+                delay,
+                t0 + Duration::from_millis(10)
+            ),
+            Some(false)
+        );
+
+        // Switching directly to PushToMute before deadline must reset state (idle unmuted),
+        // then hold & release in PTM -> switching back to PTT must also reset (idle muted).
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToMute,
+                false,
+                delay,
+                t0 + Duration::from_millis(20)
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToMute,
+                true,
+                delay,
+                t0 + Duration::from_millis(30)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToMute,
+                false,
+                delay,
+                t0 + Duration::from_millis(40)
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            tracker.evaluate(
+                MicKeyMode::PushToTalk,
+                false,
+                delay,
+                t0 + Duration::from_millis(50)
+            ),
+            Some(true)
+        );
     }
 }
