@@ -125,7 +125,7 @@ pub fn run_gui(config_path: PathBuf, force_minimized: bool) -> Result<(), String
     let minimized = force_minimized || cfg.output.start_minimized;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([720.0, 620.0])
+            .with_inner_size([920.0, 760.0])
             .with_min_inner_size([580.0, 480.0])
             .with_visible(!minimized),
         ..Default::default()
@@ -3054,6 +3054,28 @@ mod tests {
 
         st.cfg.stream.codec = "av1".into();
         st.cfg.stream.bitrate = "bad_bitrate".into();
+        st.start_stream();
+        assert!(st.proc.is_none());
+        assert_eq!(st.kind, ActiveKind::Idle);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_stream_rejects_stream_key_with_whitespace_without_spawning() {
+        let dir = std::env::temp_dir().join(format!("rec_stream_key_ws_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.stream.rtmp_url = "rtmp://live.twitch.tv/app".into();
+        let mut st = make_test_state(dir.join("rec.toml"), cfg);
+
+        st.cfg.stream.key = "live key".into();
+        st.start_stream();
+        assert!(st.proc.is_none());
+        assert_eq!(st.kind, ActiveKind::Idle);
+
+        st.cfg.stream.key = "live\nkey".into();
         st.start_stream();
         assert!(st.proc.is_none());
         assert_eq!(st.kind, ActiveKind::Idle);

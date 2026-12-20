@@ -8,3 +8,4 @@ profiles/
 *.mp4
 *.log
 library_cache.toml
+pinned.toml

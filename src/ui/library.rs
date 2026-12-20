@@ -753,12 +753,12 @@ pub fn draw(st: &mut RecState, ui_state: &mut UiState, t: &Tokens, ui: &mut egui
                         ui.vertical(|ui| {
                             // Row 1: Type badge, filename (truncated safely), and right-aligned metadata
                             ui.horizontal(|ui| {
-                                let badge_color = match item.kind {
-                                    "Recording" => t.primary,
-                                    "Clip" => t.tertiary,
-                                    _ => t.success,
+                                let (badge_label, badge_color) = match item.kind {
+                                    "Recording" => ("✓ Recording", t.success),
+                                    "Clip" => ("Clip", t.tertiary),
+                                    other => (other, t.success),
                                 };
-                                widgets::status_pill(ui, t, item.kind, badge_color);
+                                widgets::status_pill(ui, t, badge_label, badge_color);
                                 ui.add_space(6.0);
 
                                 let dt: DateTime<Local> = item.modified.into();

@@ -12,6 +12,7 @@ pub struct MonitorEntry {
     pub width: i32,
     pub height: i32,
     pub is_primary: bool,
+    pub is_hdr_active: bool,
     pub name: String,
 }
 
@@ -172,9 +173,11 @@ pub fn list_monitors() -> Vec<MonitorEntry> {
 
 #[cfg(windows)]
 fn list_monitors_dxgi() -> Vec<MonitorEntry> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1, IDXGIOutput6,
     };
+    use windows::core::Interface;
 
     let mut out = Vec::new();
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
@@ -205,6 +208,11 @@ fn list_monitors_dxgi() -> Vec<MonitorEntry> {
                 .position(|&c| c == 0)
                 .unwrap_or(desc.DeviceName.len());
             let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+            let is_hdr_active = output
+                .cast::<IDXGIOutput6>()
+                .ok()
+                .and_then(|out6| unsafe { out6.GetDesc1() }.ok())
+                .is_some_and(|d1| d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
             out.push(MonitorEntry {
                 index: out.len() as u32,
                 left: r.left,
@@ -212,6 +220,7 @@ fn list_monitors_dxgi() -> Vec<MonitorEntry> {
                 width: r.right - r.left,
                 height: r.bottom - r.top,
                 is_primary: r.left == 0 && r.top == 0,
+                is_hdr_active,
                 name,
             });
         }
@@ -253,6 +262,7 @@ fn list_monitors_gdi() -> Vec<MonitorEntry> {
                     width: r.right - r.left,
                     height: r.bottom - r.top,
                     is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
+                    is_hdr_active: false,
                     name,
                 });
             }
@@ -271,6 +281,17 @@ fn list_monitors_gdi() -> Vec<MonitorEntry> {
 #[cfg(not(windows))]
 pub fn list_monitors() -> Vec<MonitorEntry> {
     Vec::new()
+}
+
+/// Return whether HDR is currently active on `monitor_index`, falling back to
+/// the primary monitor or index 0 if `monitor_index` is not present.
+pub fn monitor_hdr_active(monitors: &[MonitorEntry], monitor_index: u32) -> bool {
+    monitors
+        .iter()
+        .find(|m| m.index == monitor_index)
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+        .is_some_and(|m| m.is_hdr_active)
 }
 
 /// Return the PID of the current foreground window on Windows, if any.
@@ -425,5 +446,36 @@ mod tests {
         assert_eq!(sanitize_app_slug("prn"), None);
         assert_eq!(sanitize_app_slug("com1"), None);
         assert_eq!(sanitize_app_slug("LPT9"), None);
+    }
+
+    fn make_mon(index: u32, is_primary: bool, is_hdr_active: bool) -> MonitorEntry {
+        MonitorEntry {
+            index,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            is_primary,
+            is_hdr_active,
+            name: format!("\\\\.\\DISPLAY{}", index + 1),
+        }
+    }
+
+    #[test]
+    fn monitor_hdr_active_matches_requested_index() {
+        let monitors = vec![make_mon(0, true, false), make_mon(1, false, true)];
+        assert!(!monitor_hdr_active(&monitors, 0));
+        assert!(monitor_hdr_active(&monitors, 1));
+    }
+
+    #[test]
+    fn monitor_hdr_active_falls_back_to_primary_then_first_then_false() {
+        assert!(!monitor_hdr_active(&[], 0));
+
+        let non_primary_hdr = vec![make_mon(0, false, false), make_mon(1, true, true)];
+        assert!(monitor_hdr_active(&non_primary_hdr, 99));
+
+        let no_primary = vec![make_mon(0, false, true), make_mon(1, false, false)];
+        assert!(monitor_hdr_active(&no_primary, 99));
     }
 }

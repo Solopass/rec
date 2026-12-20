@@ -445,21 +445,38 @@ pub fn resolve_target_pid(target_exe: &str) -> Option<u32> {
     resolve_target_pid_with_sys(&mut sys, target_exe)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioPipeStats {
+    pub silence_frames: u64,
+    pub write_retries: u64,
+    pub reconnects: u64,
+}
+
 pub struct WasapiPipe {
     pub input_url: String,
     peak_bits: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     gain_db_bits: Arc<AtomicU32>,
     gate_db_bits: Arc<AtomicU32>,
+    silence_frames: Arc<std::sync::atomic::AtomicU64>,
+    write_retries: Arc<std::sync::atomic::AtomicU64>,
+    reconnects: Arc<std::sync::atomic::AtomicU64>,
     last_error: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-// Temporary alias so Phase 1 compiles cleanly before Phase 3 updates ffmpeg.rs.
 impl WasapiPipe {
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn stats(&self) -> AudioPipeStats {
+        AudioPipeStats {
+            silence_frames: self.silence_frames.load(Ordering::Relaxed),
+            write_retries: self.write_retries.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -498,6 +515,9 @@ impl WasapiPipe {
             muted: Arc::new(AtomicBool::new(muted)),
             gain_db_bits: Arc::new(AtomicU32::new(gain_db.to_bits())),
             gate_db_bits: Arc::new(AtomicU32::new(gate_db.to_bits())),
+            silence_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            write_retries: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            reconnects: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_error: Arc::new(Mutex::new(None)),
             stop: Arc::new(AtomicBool::new(false)),
             handle: None,
@@ -519,6 +539,9 @@ impl WasapiPipe {
             muted: Arc::new(AtomicBool::new(muted)),
             gain_db_bits: Arc::new(AtomicU32::new(gain_db.to_bits())),
             gate_db_bits: Arc::new(AtomicU32::new(gate_db.to_bits())),
+            silence_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            write_retries: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            reconnects: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             last_error: Arc::new(Mutex::new(None)),
             stop,
             handle: Some(handle),
@@ -579,6 +602,17 @@ impl WasapiPipe {
         role: WasapiRole,
         aec_ref: Option<Arc<crate::aec::AecReference>>,
     ) -> Result<Self, String> {
+        Self::start_role_with_epoch(role, aec_ref, Instant::now())
+    }
+
+    /// Same as `start_role`, anchored to a shared monotonic `session_start` instant
+    /// so paired desktop/mic pipes pace initial silence against the same clock.
+    #[cfg(windows)]
+    pub fn start_role_with_epoch(
+        role: WasapiRole,
+        aec_ref: Option<Arc<crate::aec::AecReference>>,
+        session_start: Instant,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("failed to bind audio socket: {e}"))?;
         let addr = listener
@@ -588,14 +622,14 @@ impl WasapiPipe {
             .set_nonblocking(true)
             .map_err(|e| format!("set_nonblocking failed: {e}"))?;
 
-        Self::spawn_role_inner(role, Some((listener, addr.port())), aec_ref)
+        Self::spawn_role_inner(role, Some((listener, addr.port())), aec_ref, session_start)
     }
 
     /// Start a lightweight monitor-only WASAPI thread that updates live peak levels
     /// without binding a TCP socket or emitting PCM to FFmpeg.
     #[cfg(windows)]
     pub fn start_monitor(role: WasapiRole) -> Result<Self, String> {
-        Self::spawn_role_inner(role, None, None)
+        Self::spawn_role_inner(role, None, None, Instant::now())
     }
 
     /// Start a monitor-only WASAPI thread with an optional AEC reference sink/source.
@@ -604,7 +638,7 @@ impl WasapiPipe {
         role: WasapiRole,
         aec_ref: Option<Arc<crate::aec::AecReference>>,
     ) -> Result<Self, String> {
-        Self::spawn_role_inner(role, None, aec_ref)
+        Self::spawn_role_inner(role, None, aec_ref, Instant::now())
     }
 
     #[cfg(windows)]
@@ -612,6 +646,7 @@ impl WasapiPipe {
         role: WasapiRole,
         tcp: Option<(TcpListener, u16)>,
         aec_ref: Option<Arc<crate::aec::AecReference>>,
+        session_start: Instant,
     ) -> Result<Self, String> {
         let (init_muted, init_gain, init_gate) = match &role {
             WasapiRole::DesktopLoopback { gain_db, .. } => (
@@ -656,6 +691,12 @@ impl WasapiPipe {
         let gain_ref = Arc::clone(&gain_db_bits);
         let gate_db_bits = Arc::new(AtomicU32::new(init_gate.to_bits()));
         let gate_ref = Arc::clone(&gate_db_bits);
+        let silence_frames = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let silence_ref = Arc::clone(&silence_frames);
+        let write_retries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let retries_ref = Arc::clone(&write_retries);
+        let reconnects = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let reconnects_ref = Arc::clone(&reconnects);
         let last_error = Arc::new(Mutex::new(None));
         let err_ref = Arc::clone(&last_error);
         let stop = Arc::new(AtomicBool::new(false));
@@ -767,6 +808,9 @@ impl WasapiPipe {
                     &muted_ref,
                     &gain_ref,
                     &gate_ref,
+                    &silence_ref,
+                    &retries_ref,
+                    &reconnects_ref,
                     &err_ref,
                     &role,
                     active,
@@ -774,6 +818,7 @@ impl WasapiPipe {
                     proc_sys,
                     initial_proc_err,
                     aec_ref,
+                    session_start,
                 )
             } else {
                 stream_wasapi_to_writer::<std::io::Sink>(
@@ -783,6 +828,9 @@ impl WasapiPipe {
                     &muted_ref,
                     &gain_ref,
                     &gate_ref,
+                    &silence_ref,
+                    &retries_ref,
+                    &reconnects_ref,
                     &err_ref,
                     &role,
                     active,
@@ -790,6 +838,7 @@ impl WasapiPipe {
                     proc_sys,
                     initial_proc_err,
                     aec_ref,
+                    session_start,
                 )
             };
 
@@ -819,6 +868,9 @@ impl WasapiPipe {
             muted,
             gain_db_bits,
             gate_db_bits,
+            silence_frames,
+            write_retries,
+            reconnects,
             last_error,
             stop,
             handle: Some(handle),
@@ -829,6 +881,15 @@ impl WasapiPipe {
     pub fn start_role(
         _role: WasapiRole,
         _aec_ref: Option<Arc<crate::aec::AecReference>>,
+    ) -> Result<Self, String> {
+        Err("WASAPI audio is only supported on Windows".into())
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_role_with_epoch(
+        _role: WasapiRole,
+        _aec_ref: Option<Arc<crate::aec::AecReference>>,
+        _session_start: Instant,
     ) -> Result<Self, String> {
         Err("WASAPI audio is only supported on Windows".into())
     }
@@ -1247,6 +1308,9 @@ fn stream_wasapi_to_writer<W: Write>(
     muted: &AtomicBool,
     gain_db_bits: &AtomicU32,
     gate_db_bits: &AtomicU32,
+    silence_frames: &std::sync::atomic::AtomicU64,
+    write_retries: &std::sync::atomic::AtomicU64,
+    reconnects: &std::sync::atomic::AtomicU64,
     last_error: &Mutex<Option<String>>,
     role: &WasapiRole,
     mut active: Option<ActiveWasapi>,
@@ -1254,6 +1318,7 @@ fn stream_wasapi_to_writer<W: Write>(
     mut proc_sys: Option<sysinfo::System>,
     mut last_proc_open_err: Option<(u32, String)>,
     aec_ref: Option<Arc<crate::aec::AecReference>>,
+    session_start: Instant,
 ) -> Result<(), String> {
     let is_mic = matches!(role, WasapiRole::Microphone { .. });
     let desktop_device_name = match role {
@@ -1287,6 +1352,7 @@ fn stream_wasapi_to_writer<W: Write>(
     };
 
     const OUT_BYTES_PER_FRAME: usize = 8; // 48 kHz stereo f32le over TCP
+    const MAX_SILENCE_EMIT_FRAMES: usize = 9_600; // matches plan_silence_pacing cap
     if let Some(dev) = active.as_ref()
         && let Err(e) = dev.audio_client.start_stream()
     {
@@ -1314,6 +1380,10 @@ fn stream_wasapi_to_writer<W: Write>(
         }
     }
     let mut queue: VecDeque<u8> = VecDeque::with_capacity(48000 * OUT_BYTES_PER_FRAME);
+    // Pre-allocated scratch buffers reused across iterations to avoid real-time heap churn.
+    let mut raw_scratch: Vec<u8> = Vec::with_capacity(48000 * 4);
+    let mut chunk_scratch: Vec<u8> = Vec::with_capacity(48000 * OUT_BYTES_PER_FRAME);
+    let silence_buf: Vec<u8> = vec![0u8; MAX_SILENCE_EMIT_FRAMES * OUT_BYTES_PER_FRAME];
     let mut last_default_check = Instant::now();
     let mut last_proc_check = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -1321,7 +1391,7 @@ fn stream_wasapi_to_writer<W: Write>(
     let mut failed_pid_backoff: Option<(u32, Instant)> = last_proc_open_err
         .as_ref()
         .map(|(pid, _)| (*pid, Instant::now() + Duration::from_secs(10)));
-    let mut last_audio_at = Instant::now();
+    let mut last_audio_at = session_start;
     let mut gap_silence_frames: u64 = 0;
 
     // Smooth mute ramp (5 ms = 240 samples at 48 kHz) and live noise gate state.
@@ -1369,6 +1439,7 @@ fn stream_wasapi_to_writer<W: Write>(
                             failed_pid_backoff,
                             Some((pid, until)) if pid == new_pid && Instant::now() < until
                         );
+                        let mut need_dead_target_cleanup = false;
                         if !in_backoff {
                             let attach_res =
                                 open_process_loopback_device(new_pid, mode).and_then(|d| {
@@ -1413,45 +1484,48 @@ fn stream_wasapi_to_writer<W: Write>(
                                         &mut last_proc_open_err,
                                         last_error,
                                     );
-                                    let was_target = matches!(
-                                        loopback_kind,
-                                        ActiveLoopbackKind::TargetProcess(_)
-                                    );
-                                    if was_target {
-                                        if let Some(old) = active.take() {
-                                            let _ = old.audio_client.stop_stream();
-                                        }
-                                        loopback_kind = ActiveLoopbackKind::None;
-                                    }
-                                    if mode == ProcessLoopbackMode::ExcludeTree
-                                        && active.is_none()
-                                        && let Some(fb_dev) =
-                                            open_started_fallback_all_desktop(desktop_device_name)
-                                    {
-                                        active = Some(fb_dev);
-                                        loopback_kind = ActiveLoopbackKind::FallbackAllDesktop;
-                                        reset_loopback_stream_state(
-                                            &mut queue,
-                                            &mut last_audio_at,
-                                            &mut gap_silence_frames,
-                                            &mut l_env,
-                                            &mut r_env,
-                                            &aec_ref,
-                                        );
-                                        continue 'outer;
-                                    }
-                                    if was_target {
-                                        reset_loopback_stream_state(
-                                            &mut queue,
-                                            &mut last_audio_at,
-                                            &mut gap_silence_frames,
-                                            &mut l_env,
-                                            &mut r_env,
-                                            &aec_ref,
-                                        );
-                                        peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
-                                    }
+                                    need_dead_target_cleanup = true;
                                 }
+                            }
+                        } else if matches!(loopback_kind, ActiveLoopbackKind::TargetProcess(_)) {
+                            need_dead_target_cleanup = true;
+                        }
+                        if need_dead_target_cleanup {
+                            let was_target =
+                                matches!(loopback_kind, ActiveLoopbackKind::TargetProcess(_));
+                            if was_target {
+                                if let Some(old) = active.take() {
+                                    let _ = old.audio_client.stop_stream();
+                                }
+                                loopback_kind = ActiveLoopbackKind::None;
+                            }
+                            if mode == ProcessLoopbackMode::ExcludeTree
+                                && active.is_none()
+                                && let Some(fb_dev) =
+                                    open_started_fallback_all_desktop(desktop_device_name)
+                            {
+                                active = Some(fb_dev);
+                                loopback_kind = ActiveLoopbackKind::FallbackAllDesktop;
+                                reset_loopback_stream_state(
+                                    &mut queue,
+                                    &mut last_audio_at,
+                                    &mut gap_silence_frames,
+                                    &mut l_env,
+                                    &mut r_env,
+                                    &aec_ref,
+                                );
+                                continue 'outer;
+                            }
+                            if was_target {
+                                reset_loopback_stream_state(
+                                    &mut queue,
+                                    &mut last_audio_at,
+                                    &mut gap_silence_frames,
+                                    &mut l_env,
+                                    &mut r_env,
+                                    &aec_ref,
+                                );
+                                peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
                             }
                         }
                     }
@@ -1514,16 +1588,18 @@ fn stream_wasapi_to_writer<W: Write>(
                             thread::sleep(Duration::from_millis(10));
                         }
                         SilenceAction::Emit(emit_frames) => {
-                            let silence = vec![0u8; emit_frames * OUT_BYTES_PER_FRAME];
+                            let frames = emit_frames.min(MAX_SILENCE_EMIT_FRAMES);
+                            let silence = &silence_buf[..frames * OUT_BYTES_PER_FRAME];
                             if !is_mic && let Some(ref_buf) = &aec_ref {
-                                ref_buf.push_stereo_f32le(&silence);
+                                ref_buf.push_stereo_f32le(silence);
                             }
                             if let Some(w) = writer.as_deref_mut()
-                                && !write_chunk(w, &silence, stop)
+                                && !write_chunk(w, silence, stop, write_retries, last_error)
                             {
                                 break 'outer;
                             }
-                            gap_silence_frames += emit_frames as u64;
+                            silence_frames.fetch_add(frames as u64, Ordering::Relaxed);
+                            gap_silence_frames += frames as u64;
                         }
                         SilenceAction::Wait => {
                             thread::sleep(Duration::from_millis(10));
@@ -1633,6 +1709,8 @@ fn stream_wasapi_to_writer<W: Write>(
                                 gap_silence_frames = 0;
                             }
                             Err(err) => {
+                                failed_pid_backoff =
+                                    Some((new_pid, Instant::now() + Duration::from_secs(10)));
                                 record_proc_loopback_error(
                                     new_pid,
                                     target_exe_opt.as_deref(),
@@ -1682,16 +1760,18 @@ fn stream_wasapi_to_writer<W: Write>(
                             gap_silence_frames = 0;
                         }
                         SilenceAction::Emit(emit_frames) => {
-                            let silence = vec![0u8; emit_frames * OUT_BYTES_PER_FRAME];
+                            let frames = emit_frames.min(MAX_SILENCE_EMIT_FRAMES);
+                            let silence = &silence_buf[..frames * OUT_BYTES_PER_FRAME];
                             if !is_mic && let Some(ref_buf) = &aec_ref {
-                                ref_buf.push_stereo_f32le(&silence);
+                                ref_buf.push_stereo_f32le(silence);
                             }
                             if let Some(w) = writer.as_deref_mut()
-                                && !write_chunk(w, &silence, stop)
+                                && !write_chunk(w, silence, stop, write_retries, last_error)
                             {
                                 break 'outer;
                             }
-                            gap_silence_frames += emit_frames as u64;
+                            silence_frames.fetch_add(frames as u64, Ordering::Relaxed);
+                            gap_silence_frames += frames as u64;
                         }
                         SilenceAction::Wait => {}
                     }
@@ -1706,6 +1786,7 @@ fn stream_wasapi_to_writer<W: Write>(
                     gap_silence_frames = 0;
                     l_env = 0.0;
                     r_env = 0.0;
+                    reconnects.fetch_add(1, Ordering::Relaxed);
                     if is_mic {
                         if let Some(aec_inst) = &mut aec {
                             aec_inst.reset();
@@ -1740,17 +1821,19 @@ fn stream_wasapi_to_writer<W: Write>(
             }
             last_audio_at = Instant::now();
             gap_silence_frames = 0;
-            let mut chunk: Vec<u8> = if channels == 1 {
-                let raw: Vec<u8> = queue.drain(..usable).collect();
-                let mut stereo = Vec::with_capacity(raw.len() * 2);
-                for sample in raw.as_chunks::<4>().0 {
-                    stereo.extend_from_slice(sample);
-                    stereo.extend_from_slice(sample);
+            chunk_scratch.clear();
+            if channels == 1 {
+                raw_scratch.clear();
+                raw_scratch.extend(queue.drain(..usable));
+                chunk_scratch.reserve(raw_scratch.len() * 2);
+                for sample in raw_scratch.as_chunks::<4>().0 {
+                    chunk_scratch.extend_from_slice(sample);
+                    chunk_scratch.extend_from_slice(sample);
                 }
-                stereo
             } else {
-                queue.drain(..usable).collect()
-            };
+                chunk_scratch.extend(queue.drain(..usable));
+            }
+            let chunk = &mut chunk_scratch;
             let mut max_amp: f32 = 0.0;
 
             if is_mic {
@@ -1789,7 +1872,7 @@ fn stream_wasapi_to_writer<W: Write>(
                     }
                 }
                 if let (Some(ref_buf), Some(aec_inst)) = (&aec_ref, &mut aec) {
-                    aec_inst.process_stereo_f32le(&mut chunk, ref_buf);
+                    aec_inst.process_stereo_f32le(chunk, ref_buf);
                 }
 
                 let gain_db = f32::from_bits(gain_db_bits.load(Ordering::Relaxed));
@@ -1808,7 +1891,7 @@ fn stream_wasapi_to_writer<W: Write>(
                 let is_muted = muted.load(Ordering::Relaxed);
                 let target_mute = if is_muted { 0.0f32 } else { 1.0f32 };
                 max_amp = process_mic_gain_gate_mute(
-                    &mut chunk,
+                    chunk,
                     gain_lin,
                     gate_active,
                     gate_thresh,
@@ -1831,7 +1914,7 @@ fn stream_wasapi_to_writer<W: Write>(
                 }
                 // Feed pre-gain desktop audio to AEC so recording volume never shifts echo reference.
                 if let Some(ref_buf) = &aec_ref {
-                    ref_buf.push_stereo_f32le(&chunk);
+                    ref_buf.push_stereo_f32le(chunk);
                 }
                 let gain_db = f32::from_bits(gain_db_bits.load(Ordering::Relaxed));
                 let gain_lin = if gain_db.is_finite() && gain_db.abs() > 0.05 {
@@ -1862,7 +1945,7 @@ fn stream_wasapi_to_writer<W: Write>(
 
             update_peak_max(peak_bits, max_amp);
             if let Some(w) = writer.as_deref_mut()
-                && !write_chunk(w, &chunk, stop)
+                && !write_chunk(w, chunk, stop, write_retries, last_error)
             {
                 break;
             }
@@ -1874,16 +1957,18 @@ fn stream_wasapi_to_writer<W: Write>(
                     thread::sleep(Duration::from_millis(5));
                 }
                 SilenceAction::Emit(emit_frames) => {
-                    let silence = vec![0u8; emit_frames * OUT_BYTES_PER_FRAME];
+                    let frames = emit_frames.min(MAX_SILENCE_EMIT_FRAMES);
+                    let silence = &silence_buf[..frames * OUT_BYTES_PER_FRAME];
                     if !is_mic && let Some(ref_buf) = &aec_ref {
-                        ref_buf.push_stereo_f32le(&silence);
+                        ref_buf.push_stereo_f32le(silence);
                     }
                     if let Some(w) = writer.as_deref_mut()
-                        && !write_chunk(w, &silence, stop)
+                        && !write_chunk(w, silence, stop, write_retries, last_error)
                     {
                         break;
                     }
-                    gap_silence_frames += emit_frames as u64;
+                    silence_frames.fetch_add(frames as u64, Ordering::Relaxed);
+                    gap_silence_frames += frames as u64;
                 }
                 SilenceAction::Wait => {
                     thread::sleep(Duration::from_millis(5));
@@ -1900,30 +1985,73 @@ fn stream_wasapi_to_writer<W: Write>(
     Ok(())
 }
 
-#[cfg(windows)]
-fn write_chunk<W: Write>(writer: &mut W, data: &[u8], stop: &AtomicBool) -> bool {
+#[cfg(any(windows, test))]
+const MAX_WRITE_STALL_DURATION: Duration = Duration::from_secs(5);
+
+#[cfg(any(windows, test))]
+fn write_chunk_with_backoff<W: Write>(
+    writer: &mut W,
+    data: &[u8],
+    stop: &AtomicBool,
+    write_retries: &std::sync::atomic::AtomicU64,
+    last_error: &Mutex<Option<String>>,
+    max_stall: Duration,
+) -> bool {
     let mut offset = 0;
+    let mut stall_started: Option<Instant> = None;
     while offset < data.len() {
         if stop.load(Ordering::SeqCst) {
             return false;
         }
         match writer.write(&data[offset..]) {
             Ok(0) => return false,
-            Ok(n) => offset += n,
+            Ok(n) => {
+                offset += n;
+                stall_started = None;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                continue;
+            }
             Err(ref e)
                 if matches!(
                     e.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                continue;
+                write_retries.fetch_add(1, Ordering::Relaxed);
+                let started = *stall_started.get_or_insert_with(Instant::now);
+                if started.elapsed() >= max_stall {
+                    if !stop.load(Ordering::SeqCst)
+                        && let Ok(mut g) = last_error.lock()
+                    {
+                        *g = Some("audio pipe write stalled (timed out)".into());
+                    }
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(5));
             }
             Err(_) => return false,
         }
     }
     true
+}
+
+#[cfg(windows)]
+fn write_chunk<W: Write>(
+    writer: &mut W,
+    data: &[u8],
+    stop: &AtomicBool,
+    write_retries: &std::sync::atomic::AtomicU64,
+    last_error: &Mutex<Option<String>>,
+) -> bool {
+    write_chunk_with_backoff(
+        writer,
+        data,
+        stop,
+        write_retries,
+        last_error,
+        MAX_WRITE_STALL_DURATION,
+    )
 }
 
 #[cfg(test)]
@@ -2294,5 +2422,128 @@ mod tests {
             warn2.is_some(),
             "expected fallback warning for blank target"
         );
+    }
+
+    #[test]
+    fn write_chunk_with_backoff_times_out_and_sets_error() {
+        struct AlwaysWouldBlock;
+        impl Write for AlwaysWouldBlock {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "buffer full",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let stop = AtomicBool::new(false);
+        let retries = std::sync::atomic::AtomicU64::new(0);
+        let err = Mutex::new(None);
+        let mut writer = AlwaysWouldBlock;
+        let ok = write_chunk_with_backoff(
+            &mut writer,
+            &[0u8; 64],
+            &stop,
+            &retries,
+            &err,
+            Duration::from_millis(25),
+        );
+        assert!(!ok, "expected stalled write to bail out");
+        assert!(retries.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            err.lock().unwrap().as_deref(),
+            Some("audio pipe write stalled (timed out)")
+        );
+    }
+
+    #[test]
+    fn write_chunk_with_backoff_exits_promptly_on_stop() {
+        struct AlwaysTimedOut;
+        impl Write for AlwaysTimedOut {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let stop = AtomicBool::new(true);
+        let retries = std::sync::atomic::AtomicU64::new(0);
+        let err = Mutex::new(None);
+        let mut writer = AlwaysTimedOut;
+        let ok = write_chunk_with_backoff(
+            &mut writer,
+            &[0u8; 64],
+            &stop,
+            &retries,
+            &err,
+            Duration::from_secs(5),
+        );
+        assert!(!ok);
+        assert_eq!(retries.load(Ordering::Relaxed), 0);
+        assert!(err.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn write_chunk_with_backoff_handles_partial_writes_and_interrupted() {
+        struct FlakyWriter {
+            buf: Vec<u8>,
+            calls: usize,
+        }
+        impl Write for FlakyWriter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "interrupted",
+                    )),
+                    2 => {
+                        let n = data.len().min(3);
+                        self.buf.extend_from_slice(&data[..n]);
+                        Ok(n)
+                    }
+                    3 => Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "busy",
+                    )),
+                    _ => {
+                        self.buf.extend_from_slice(data);
+                        Ok(data.len())
+                    }
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let stop = AtomicBool::new(false);
+        let retries = std::sync::atomic::AtomicU64::new(0);
+        let err = Mutex::new(None);
+        let mut writer = FlakyWriter {
+            buf: Vec::new(),
+            calls: 0,
+        };
+        let payload = b"hello world";
+        let ok = write_chunk_with_backoff(
+            &mut writer,
+            payload,
+            &stop,
+            &retries,
+            &err,
+            Duration::from_secs(1),
+        );
+        assert!(ok);
+        assert_eq!(writer.buf, payload);
+        assert_eq!(retries.load(Ordering::Relaxed), 1);
+        assert!(err.lock().unwrap().is_none());
     }
 }

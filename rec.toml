@@ -8,24 +8,48 @@ accent = "crimson"
 show_sparklines = true
 confirm_delete = true
 title_stats = true
-hud_enabled = false
+hud_enabled = true
 hud_corner = "top_right"
 hud_opacity = 0.85
 hud_monitor_index = 0
 hud_show_when_idle = false
 
 [capture]
-mode = "window"
+mode = "desktop"
 monitor_index = 0
 capture_mode = "keep_framerate"
-window_exe = '(?i)^ttydrecomp\.exe$'
+window_exe = ""
 window_title = ""
 capture_cursor = true
 framerate = 60
 hdr_tonemap = false
 hdr_passthrough = false
 watch_exes = []
-profile_rules = []
+
+[[capture.profile_rules]]
+exe = "cs2.exe"
+profile = "competitive"
+auto_replay = true
+
+[[capture.profile_rules]]
+exe = "project8.exe"
+profile = "competitive"
+auto_replay = true
+
+[[capture.profile_rules]]
+exe = "RocketLeague.exe"
+profile = "competitive"
+auto_replay = true
+
+[[capture.profile_rules]]
+exe = "ttydrecomp.exe"
+profile = "ttyd"
+auto_replay = true
+
+[[capture.profile_rules]]
+exe = "javaw.exe"
+profile = "longplay"
+auto_replay = false
 
 [video]
 codec = "av1_amf"
@@ -33,9 +57,9 @@ rate_control = "cqp"
 qp_i = 85
 qp_p = 95
 qp_b = 105
-bitrate = "6M"
-max_bitrate = "10M"
-bufsize = "10M"
+bitrate = "12M"
+max_bitrate = "20M"
+bufsize = "20M"
 gop = 600
 b_frames = 3
 bf_pattern = 2
@@ -50,8 +74,8 @@ preanalysis = false
 enabled = true
 desktop_loopback = true
 desktop_device = ""
-desktop_mode = "include_process"
-desktop_target_exe = "ttydrecomp.exe"
+desktop_mode = "all_desktop"
+desktop_target_exe = ""
 desktop_gain_db = 0.0
 separate_tracks = true
 mix_limiter = true
@@ -61,8 +85,8 @@ mic_denoise = false
 mic_speaker_gate = false
 mic_aec = false
 mic_mono = true
-mic_gate_db = -80.0
-mic_muted = true
+mic_gate_db = -55.0
+mic_muted = false
 mic_gain_db = 0.0
 mic_key_mode = "toggle"
 ptt_release_delay_ms = 250
@@ -76,13 +100,13 @@ replay_buffer_seconds = 30
 replay_segment_seconds = 5
 post_clip_seconds = 0
 auto_name_by_app = true
-auto_folder_by_app = false
+auto_folder_by_app = true
 start_with_windows = false
 audio_cues = true
 visual_toast = false
 start_minimized = false
-max_storage_gb = 0.0
-low_disk_warning_gb = 5.0
+max_storage_gb = 150.0
+low_disk_warning_gb = 10.0
 media_player = ""
 auto_copy_compressed = false
 
@@ -92,11 +116,11 @@ rtmp_url = "rtmp://a.twitch.tv/app/"
 key = ""
 gop = 120
 bitrate = "6M"
-max_bitrate = "10M"
-bufsize = "10M"
-audio_bitrate = "128k"
-output_resolution = ""
-output_fps = 0
+max_bitrate = "6M"
+bufsize = "6M"
+audio_bitrate = "160k"
+output_resolution = "1920x1080"
+output_fps = 60
 
 [hotkeys]
 start_stop = "Ctrl+Shift+R"
@@ -104,5 +128,5 @@ save_clip = "Ctrl+Shift+C"
 screenshot = "Ctrl+Shift+S"
 bookmark = "Ctrl+Shift+B"
 mute_mic = "Ctrl+Shift+M"
-toggle_replay = ""
+toggle_replay = "Ctrl+Shift+P"
 ptt = ""

@@ -253,10 +253,12 @@ impl FfmpegProcess {
             None
         };
 
+        let session_start = Instant::now();
         let desktop_pipe = if has_desktop {
             let (role, warn) =
                 crate::audio::desktop_loopback_role_for(&cfg.audio, &cfg.capture, active_rule_exe);
-            let pipe = WasapiPipe::start_role(role, aec_ref.clone()).map_err(io::Error::other)?;
+            let pipe = WasapiPipe::start_role_with_epoch(role, aec_ref.clone(), session_start)
+                .map_err(io::Error::other)?;
             if let Some(msg) = warn {
                 pipe.set_initial_warning(msg.to_string());
             }
@@ -267,7 +269,7 @@ impl FfmpegProcess {
 
         let mic_pipe = if let Some(device_name) = mic_target {
             Some(
-                WasapiPipe::start_role(
+                WasapiPipe::start_role_with_epoch(
                     WasapiRole::Microphone {
                         device_name,
                         mono: cfg.audio.mic_mono,
@@ -276,6 +278,7 @@ impl FfmpegProcess {
                         gate_db: cfg.audio.mic_gate_db,
                     },
                     aec_ref,
+                    session_start,
                 )
                 .map_err(io::Error::other)?,
             )
@@ -285,7 +288,11 @@ impl FfmpegProcess {
 
         let desk_url = desktop_pipe.as_ref().map(|p| p.input_url.as_str());
         let mic_url = mic_pipe.as_ref().map(|p| p.input_url.as_str());
-        let mut args = build_args_with_pipe(cfg, &mode, desk_url, mic_url);
+        let monitors = crate::windows_enum::list_monitors();
+        let monitor_hdr_active =
+            crate::windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+        let mut args =
+            build_args_with_pipe_and_hdr(cfg, &mode, desk_url, mic_url, monitor_hdr_active);
         // Emit machine-readable progress to stdout while keeping stderr quiet unless it errors.
         args.splice(
             2..2,
@@ -436,6 +443,23 @@ impl FfmpegProcess {
         }
     }
 
+    pub fn audio_stats(&self) -> crate::audio::AudioPipeStats {
+        let mut out = crate::audio::AudioPipeStats::default();
+        if let Some(p) = &self.desktop_pipe {
+            let s = p.stats();
+            out.silence_frames = out.silence_frames.saturating_add(s.silence_frames);
+            out.write_retries = out.write_retries.saturating_add(s.write_retries);
+            out.reconnects = out.reconnects.saturating_add(s.reconnects);
+        }
+        if let Some(p) = &self.mic_pipe {
+            let s = p.stats();
+            out.silence_frames = out.silence_frames.saturating_add(s.silence_frames);
+            out.write_retries = out.write_retries.saturating_add(s.write_retries);
+            out.reconnects = out.reconnects.saturating_add(s.reconnects);
+        }
+        out
+    }
+
     pub fn stats(&self) -> ProgressStats {
         self.stats.lock().map(|g| g.clone()).unwrap_or_default()
     }
@@ -472,14 +496,17 @@ impl FfmpegProcess {
     }
 
     /// Gracefully stop ffmpeg by sending 'q\n' to stdin, falling back to kill after timeout.
+    ///
+    /// Pipe threads are signaled immediately via `request_stop()` and joined only *after*
+    /// FFmpeg exits (or is killed), preventing a stalled TCP audio writer from deadlocking `stop()`.
     pub fn stop(&mut self, timeout: Duration) -> io::Result<ExitStatus> {
+        if let Some(p) = &self.desktop_pipe {
+            p.request_stop();
+        }
+        if let Some(p) = &self.mic_pipe {
+            p.request_stop();
+        }
         if let Some(status) = self.child.try_wait()? {
-            if let Some(p) = &self.desktop_pipe {
-                p.request_stop();
-            }
-            if let Some(p) = &self.mic_pipe {
-                p.request_stop();
-            }
             self.desktop_pipe.take();
             self.mic_pipe.take();
             self.join_io();
@@ -490,30 +517,23 @@ impl FfmpegProcess {
             let _ = stdin.write_all(b"q\n");
             let _ = stdin.flush();
         }
-        // Close WASAPI streams in parallel so FFmpeg sees clean audio EOF immediately.
-        if let Some(p) = &self.desktop_pipe {
-            p.request_stop();
-        }
-        if let Some(p) = &self.mic_pipe {
-            p.request_stop();
-        }
-        self.desktop_pipe.take();
-        self.mic_pipe.take();
 
         let deadline = Instant::now() + timeout;
-        loop {
+        let status = loop {
             if let Some(status) = self.child.try_wait()? {
-                self.join_io();
-                return Ok(status);
+                break status;
             }
             if Instant::now() >= deadline {
                 let _ = self.child.kill();
-                let status = self.child.wait()?;
-                self.join_io();
-                return Ok(status);
+                break self.child.wait()?;
             }
-            thread::sleep(Duration::from_millis(50));
-        }
+            thread::sleep(Duration::from_millis(25));
+        };
+        // Join audio pipe threads and stdio readers only after FFmpeg has exited.
+        self.desktop_pipe.take();
+        self.mic_pipe.take();
+        self.join_io();
+        Ok(status)
     }
 }
 
@@ -526,6 +546,11 @@ impl Drop for FfmpegProcess {
 /// Build the complete ffmpeg CLI argument list for a given mode.
 #[allow(dead_code)]
 pub fn build_args(cfg: &Config, mode: &RunMode) -> Vec<String> {
+    build_args_with_hdr(cfg, mode, false)
+}
+
+/// Build the complete ffmpeg CLI argument list for a given mode and monitor HDR state.
+pub fn build_args_with_hdr(cfg: &Config, mode: &RunMode, monitor_hdr_active: bool) -> Vec<String> {
     let desk_pipe = if cfg.audio.enabled && cfg.audio.desktop_loopback {
         Some("tcp://127.0.0.1:<port>")
     } else {
@@ -536,18 +561,29 @@ pub fn build_args(cfg: &Config, mode: &RunMode) -> Vec<String> {
     } else {
         None
     };
-    build_args_with_pipe(cfg, mode, desk_pipe, mic_pipe)
+    build_args_with_pipe_and_hdr(cfg, mode, desk_pipe, mic_pipe, monitor_hdr_active)
 }
 
+#[allow(dead_code)]
 pub fn build_args_with_pipe(
     cfg: &Config,
     mode: &RunMode,
     loopback_pipe: Option<&str>,
     mic_pipe: Option<&str>,
 ) -> Vec<String> {
+    build_args_with_pipe_and_hdr(cfg, mode, loopback_pipe, mic_pipe, false)
+}
+
+pub fn build_args_with_pipe_and_hdr(
+    cfg: &Config,
+    mode: &RunMode,
+    loopback_pipe: Option<&str>,
+    mic_pipe: Option<&str>,
+    monitor_hdr_active: bool,
+) -> Vec<String> {
     let mut args = vec!["-y".to_string(), "-hide_banner".to_string()];
 
-    let hdr_mode = resolve_capture_hdr_mode(cfg, mode);
+    let hdr_mode = resolve_capture_hdr_mode(cfg, mode, monitor_hdr_active);
     let stream_scale = if matches!(mode, RunMode::Stream { .. }) {
         crate::config::parse_resolution(&cfg.stream.output_resolution)
     } else {
@@ -761,10 +797,10 @@ pub fn build_args_with_pipe(
             stream_video.max_bitrate = cfg.stream.max_bitrate.clone();
             stream_video.bufsize = cfg.stream.bufsize.clone();
             stream_video.preencode = false;
+            stream_video.preanalysis = false;
             append_video_args(&mut args, &stream_video, cfg.stream.gop);
-            if hdr_mode != CaptureHdrMode::Passthrough10Bit {
-                append_sdr_color_args(&mut args);
-            }
+            // Stream mode always resolves to SDR or TonemapSdr (never Passthrough10Bit).
+            append_sdr_color_args(&mut args);
             if cfg.stream.output_fps > 0 && cfg.stream.output_fps < cfg.capture.framerate.max(1) {
                 args.extend(["-r".into(), cfg.stream.output_fps.to_string()]);
             }
@@ -844,7 +880,11 @@ enum CaptureHdrMode {
     Passthrough10Bit,
 }
 
-fn resolve_capture_hdr_mode(cfg: &Config, mode: &RunMode) -> CaptureHdrMode {
+fn resolve_capture_hdr_mode(
+    cfg: &Config,
+    mode: &RunMode,
+    monitor_hdr_active: bool,
+) -> CaptureHdrMode {
     if cfg.capture.hdr_tonemap {
         CaptureHdrMode::TonemapSdr
     } else if cfg.capture.hdr_passthrough {
@@ -857,6 +897,8 @@ fn resolve_capture_hdr_mode(cfg: &Config, mode: &RunMode) -> CaptureHdrMode {
         } else {
             CaptureHdrMode::TonemapSdr
         }
+    } else if monitor_hdr_active {
+        CaptureHdrMode::TonemapSdr
     } else {
         CaptureHdrMode::Sdr
     }
@@ -951,12 +993,28 @@ fn build_capture_filter_with_hdr(
     };
 
     match hdr_mode {
-        CaptureHdrMode::TonemapSdr => format!(
-            "{base},hwdownload,zscale=tin=linear:pin=bt709:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12"
-        ),
-        CaptureHdrMode::Passthrough10Bit => format!(
-            "{base},hwdownload,zscale=tin=linear:pin=bt709:npl=80:t=smpte2084:p=bt2020:m=bt2020nc:r=tv,format=p010le"
-        ),
+        CaptureHdrMode::TonemapSdr => {
+            if cap.hdr_backend.trim().eq_ignore_ascii_case("libplacebo") {
+                format!(
+                    "{base},hwdownload,format=rgbaf16le,libplacebo=format=nv12:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+                )
+            } else {
+                format!(
+                    "{base},hwdownload,format=rgbaf16le,zscale=tin=linear:pin=bt709:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=nv12"
+                )
+            }
+        }
+        CaptureHdrMode::Passthrough10Bit => {
+            if cap.hdr_backend.trim().eq_ignore_ascii_case("libplacebo") {
+                format!(
+                    "{base},hwdownload,format=rgbaf16le,libplacebo=format=p010le:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084:range=tv"
+                )
+            } else {
+                format!(
+                    "{base},hwdownload,format=rgbaf16le,zscale=tin=linear:pin=bt709:npl=80:t=smpte2084:p=bt2020:m=bt2020nc:r=tv,format=p010le"
+                )
+            }
+        }
         CaptureHdrMode::Sdr => base,
     }
 }
@@ -1005,6 +1063,9 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
 
     args.extend(["-g".into(), gop.max(1).to_string()]);
 
+    let is_amf = is_av1
+        || codec.eq_ignore_ascii_case("hevc_amf")
+        || codec.eq_ignore_ascii_case("h264_amf");
     if is_av1 {
         args.extend([
             "-max_b_frames".into(),
@@ -1013,12 +1074,17 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
             v.bf_pattern.min(v.b_frames).to_string(),
             "-aq_mode".into(),
             v.aq_mode.trim().into(),
+        ]);
+    }
+
+    if is_amf {
+        args.extend([
             "-pa_paq_mode".into(),
             v.pa_paq_mode.trim().into(),
             "-pa_taq_mode".into(),
             v.pa_taq_mode.to_string(),
         ]);
-        if v.preanalysis {
+        if v.preanalysis && !rate_control.eq_ignore_ascii_case("cqp") {
             args.extend(["-preanalysis".into(), "true".into()]);
         }
     }
@@ -1037,13 +1103,22 @@ fn append_audio_args(args: &mut Vec<String>, bitrate: &str, sample_rate: Option<
 
 /// Format the exact ffmpeg command line for the current Record config.
 pub fn format_command_preview(cfg: &Config) -> String {
-    let args = build_args(
+    let monitors = crate::windows_enum::list_monitors();
+    let monitor_hdr_active =
+        crate::windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+    format_command_preview_with_hdr(cfg, monitor_hdr_active)
+}
+
+/// Format the exact ffmpeg command line for the current Record config and monitor HDR state.
+pub fn format_command_preview_with_hdr(cfg: &Config, monitor_hdr_active: bool) -> String {
+    let args = build_args_with_hdr(
         cfg,
         &RunMode::Record {
             output_path: cfg
                 .resolve_output_dir(&cfg.output.record_dir, "recordings")
                 .join("preview.mkv"),
         },
+        monitor_hdr_active,
     );
     let quoted: Vec<String> = args
         .into_iter()
@@ -1065,8 +1140,13 @@ pub fn format_command_preview(cfg: &Config) -> String {
     format!("ffmpeg {}", quoted.join(" "))
 }
 
+#[cfg(test)]
 fn build_screenshot_filter(cap: &CaptureConfig) -> String {
-    let hdr = cap.hdr_tonemap || cap.hdr_passthrough;
+    build_screenshot_filter_with_hdr(cap, false)
+}
+
+fn build_screenshot_filter_with_hdr(cap: &CaptureConfig, monitor_hdr_active: bool) -> String {
+    let hdr = cap.hdr_tonemap || cap.hdr_passthrough || monitor_hdr_active;
     let fps = cap.framerate.max(1);
     let base = if cap.mode.trim().eq_ignore_ascii_case("window") {
         let mut opts = vec![
@@ -1104,9 +1184,15 @@ fn build_screenshot_filter(cap: &CaptureConfig) -> String {
     };
 
     if hdr {
-        format!(
-            "{base},hwdownload,zscale=tin=linear:pin=bt709:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=iec61966-2-1:m=gbr:r=pc,format=rgb24[v]"
-        )
+        if cap.hdr_backend.trim().eq_ignore_ascii_case("libplacebo") {
+            format!(
+                "{base},hwdownload,format=rgbaf16le,libplacebo=format=rgb24:tonemapping=hable:colorspace=gbr:color_primaries=bt709:color_trc=iec61966-2-1:range=pc,format=rgb24[v]"
+            )
+        } else {
+            format!(
+                "{base},hwdownload,format=rgbaf16le,zscale=tin=linear:pin=bt709:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=iec61966-2-1:m=gbr:r=pc,format=rgb24[v]"
+            )
+        }
     } else {
         format!("{base},hwdownload,format=bgra,format=rgb24[v]")
     }
@@ -1114,6 +1200,18 @@ fn build_screenshot_filter(cap: &CaptureConfig) -> String {
 
 /// Capture a single PNG screenshot using the configured capture source.
 pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, String> {
+    let monitors = crate::windows_enum::list_monitors();
+    let monitor_hdr_active =
+        crate::windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+    take_screenshot_with_hdr(cfg, out, monitor_hdr_active)
+}
+
+/// Capture a single PNG screenshot using the configured capture source and monitor HDR state.
+pub fn take_screenshot_with_hdr(
+    cfg: &Config,
+    out: Option<PathBuf>,
+    monitor_hdr_active: bool,
+) -> Result<PathBuf, String> {
     validate_capture_config(&cfg.capture)?;
     let auto_named = out.is_none();
     let out_path = match out {
@@ -1139,7 +1237,7 @@ pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, St
         }
     };
 
-    let filter = build_screenshot_filter(&cfg.capture);
+    let filter = build_screenshot_filter_with_hdr(&cfg.capture, monitor_hdr_active);
 
     let output = ffmpeg_command()
         .args([
@@ -1532,7 +1630,7 @@ Encoders:
         )
         .join(" ");
         assert!(rec_av1.contains(
-            "output_fmt=16bit,hwdownload,zscale=tin=linear:pin=bt709:npl=80:t=smpte2084:p=bt2020:m=bt2020nc:r=tv,format=p010le[v]"
+            "output_fmt=16bit,hwdownload,format=rgbaf16le,zscale=tin=linear:pin=bt709:npl=80:t=smpte2084:p=bt2020:m=bt2020nc:r=tv,format=p010le[v]"
         ));
         assert!(rec_av1.contains(
             "-pix_fmt p010le -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv"
@@ -1549,7 +1647,7 @@ Encoders:
         )
         .join(" ");
         assert!(replay_hevc.contains(
-            "hwdownload,zscale=tin=linear:pin=bt709:npl=80:t=smpte2084:p=bt2020:m=bt2020nc:r=tv,format=p010le[v]"
+            "hwdownload,format=rgbaf16le,zscale=tin=linear:pin=bt709:npl=80:t=smpte2084:p=bt2020:m=bt2020nc:r=tv,format=p010le[v]"
         ));
         assert!(replay_hevc.contains(
             "-pix_fmt p010le -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv"
@@ -1775,5 +1873,250 @@ Encoders:
             proc.take_audio_error().as_deref(),
             Some("Desktop: desktop warning")
         );
+    }
+
+    #[test]
+    fn av1_preanalysis_omitted_in_cqp_and_emitted_in_vbr_peak() {
+        let mut cfg = Config::default();
+        cfg.video.codec = "av1_amf".into();
+        cfg.video.preanalysis = true;
+        cfg.audio.enabled = false;
+
+        cfg.video.rate_control = "cqp".into();
+        let cqp_args = build_args(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("out.mkv"),
+            },
+        );
+        assert!(
+            !cqp_args.iter().any(|a| a == "-preanalysis"),
+            "expected -preanalysis omitted in cqp mode, got {cqp_args:?}"
+        );
+
+        cfg.video.rate_control = "vbr_peak".into();
+        let vbr_args = build_args(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("out.mkv"),
+            },
+        );
+        assert!(
+            vbr_args.windows(2).any(|w| w == ["-preanalysis", "true"]),
+            "expected -preanalysis true in vbr_peak mode, got {vbr_args:?}"
+        );
+
+        cfg.stream.codec = "av1_amf".into();
+        let stream_args = build_args(
+            &cfg,
+            &RunMode::Stream {
+                rtmp_target: "rtmp://live.twitch.tv/app/live_key".into(),
+            },
+        );
+        assert!(
+            !stream_args.iter().any(|a| a == "-preanalysis"),
+            "expected -preanalysis omitted in stream mode, got {stream_args:?}"
+        );
+    }
+
+    #[test]
+    fn monitor_hdr_active_forces_tonemap_instead_of_raw_sdr_vsrc_amf() {
+        let mut cfg = Config::default();
+        cfg.capture.hdr_tonemap = false;
+        cfg.capture.hdr_passthrough = false;
+        cfg.video.codec = "av1_amf".into();
+
+        let rec = build_args_with_hdr(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("out.mkv"),
+            },
+            true,
+        )
+        .join(" ");
+        assert!(rec.contains("gfxcapture="), "expected gfxcapture, got {rec}");
+        assert!(rec.contains("output_fmt=16bit"), "expected 16bit capture, got {rec}");
+        assert!(rec.contains("tonemap=hable"), "expected tonemap=hable, got {rec}");
+        assert!(rec.contains("zscale="), "expected zscale, got {rec}");
+        assert!(!rec.contains("vsrc_amf"), "must not use raw vsrc_amf on HDR monitor: {rec}");
+        assert!(rec.contains("-color_primaries bt709"), "expected bt709 tags, got {rec}");
+
+        let replay = build_args_with_hdr(
+            &cfg,
+            &RunMode::Replay {
+                segment_pattern: PathBuf::from("seg%03d.mkv"),
+                segment_seconds: 10,
+                wrap_count: 6,
+            },
+            true,
+        )
+        .join(" ");
+        assert!(replay.contains("tonemap=hable"), "expected tonemap on replay, got {replay}");
+        assert!(!replay.contains("vsrc_amf"), "must not use raw vsrc_amf on replay: {replay}");
+
+        let stream = build_args_with_hdr(
+            &cfg,
+            &RunMode::Stream {
+                rtmp_target: "rtmp://live.twitch.tv/app/live_key".into(),
+            },
+            true,
+        )
+        .join(" ");
+        assert!(stream.contains("tonemap=hable"), "expected tonemap on stream, got {stream}");
+        assert!(!stream.contains("vsrc_amf"), "must not use raw vsrc_amf on stream: {stream}");
+    }
+
+    #[test]
+    fn monitor_hdr_active_with_passthrough_uses_10bit_for_record_and_tonemap_for_stream() {
+        let mut cfg = Config::default();
+        cfg.capture.hdr_tonemap = false;
+        cfg.capture.hdr_passthrough = true;
+        cfg.video.codec = "av1_amf".into();
+
+        let rec = build_args_with_hdr(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("out.mkv"),
+            },
+            true,
+        )
+        .join(" ");
+        assert!(rec.contains("-pix_fmt p010le"), "expected p010le passthrough, got {rec}");
+        assert!(rec.contains("-color_trc smpte2084"), "expected smpte2084, got {rec}");
+
+        let stream = build_args_with_hdr(
+            &cfg,
+            &RunMode::Stream {
+                rtmp_target: "rtmp://live.twitch.tv/app/live_key".into(),
+            },
+            true,
+        )
+        .join(" ");
+        assert!(stream.contains("tonemap=hable"), "stream must tonemap even with passthrough, got {stream}");
+        assert!(!stream.contains("p010le"), "stream must not use p010le, got {stream}");
+    }
+
+    #[test]
+    fn screenshot_filter_with_monitor_hdr_active_enables_tonemap() {
+        let cap = CaptureConfig {
+            hdr_tonemap: false,
+            hdr_passthrough: false,
+            ..Default::default()
+        };
+
+        let sdr = build_screenshot_filter_with_hdr(&cap, false);
+        assert!(!sdr.contains("output_fmt=16bit"));
+        assert!(!sdr.contains("tonemap=hable"));
+
+        let hdr = build_screenshot_filter_with_hdr(&cap, true);
+        assert!(hdr.contains("output_fmt=16bit"));
+        assert!(hdr.contains("tonemap=hable"));
+    }
+
+    #[test]
+    fn hdr_backend_switches_between_zscale_and_libplacebo() {
+        let mut cap = CaptureConfig {
+            mode: "desktop".into(),
+            hdr_tonemap: true,
+            hdr_backend: "zscale".into(),
+            ..Default::default()
+        };
+        let zscale_sdr = build_capture_filter_with_hdr(&cap, CaptureHdrMode::TonemapSdr, false);
+        assert!(zscale_sdr.contains("zscale=tin=linear"));
+        assert!(!zscale_sdr.contains("libplacebo"));
+
+        let zscale_p010 =
+            build_capture_filter_with_hdr(&cap, CaptureHdrMode::Passthrough10Bit, false);
+        assert!(zscale_p010.contains("zscale=tin=linear"));
+        assert!(zscale_p010.contains("format=p010le"));
+        assert!(!zscale_p010.contains("libplacebo"));
+
+        cap.hdr_backend = "libplacebo".into();
+        let lp_sdr = build_capture_filter_with_hdr(&cap, CaptureHdrMode::TonemapSdr, false);
+        assert!(lp_sdr.contains("libplacebo=format=nv12:tonemapping=hable"));
+        assert!(!lp_sdr.contains("zscale"));
+
+        let lp_p010 = build_capture_filter_with_hdr(&cap, CaptureHdrMode::Passthrough10Bit, false);
+        assert!(lp_p010.contains("libplacebo=format=p010le:colorspace=bt2020nc"));
+        assert!(!lp_p010.contains("zscale"));
+
+        let lp_shot = build_screenshot_filter_with_hdr(&cap, true);
+        assert!(lp_shot.contains(
+            "libplacebo=format=rgb24:tonemapping=hable:colorspace=gbr:color_primaries=bt709:color_trc=iec61966-2-1:range=pc"
+        ));
+        assert!(!lp_shot.contains("zscale"));
+    }
+
+    #[test]
+    fn stop_kills_child_before_joining_slow_pipe_threads() {
+        let child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn cmd sleep")
+        } else {
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 5"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn sh sleep")
+        };
+
+        let mut proc = FfmpegProcess {
+            child,
+            stats: Arc::new(Mutex::new(ProgressStats::default())),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            stdout_handle: None,
+            stderr_handle: None,
+            desktop_pipe: Some(WasapiPipe::for_live_test(false, 0.0, -80.0)),
+            mic_pipe: Some(WasapiPipe::for_live_test(false, 0.0, -80.0)),
+        };
+
+        let start = Instant::now();
+        let _ = proc.stop(Duration::from_millis(120)).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected stop() to kill child promptly, took {elapsed:?}"
+        );
+        assert!(proc.desktop_pipe.is_none());
+        assert!(proc.mic_pipe.is_none());
+    }
+
+    #[test]
+    fn hevc_and_h264_amf_emit_paq_taq_and_non_cqp_preanalysis() {
+        for codec in ["hevc_amf", "h264_amf"] {
+            let mut cfg = Config::default();
+            cfg.audio.enabled = false;
+            cfg.video.codec = codec.into();
+            cfg.video.preanalysis = true;
+            cfg.video.pa_paq_mode = "caq".into();
+            cfg.video.pa_taq_mode = 2;
+
+            cfg.video.rate_control = "cqp".into();
+            let cqp = build_args(
+                &cfg,
+                &RunMode::Record {
+                    output_path: PathBuf::from("out.mkv"),
+                },
+            )
+            .join(" ");
+            assert!(cqp.contains("-pa_paq_mode caq"), "missing pa_paq_mode for {codec}: {cqp}");
+            assert!(cqp.contains("-pa_taq_mode 2"), "missing pa_taq_mode for {codec}: {cqp}");
+            assert!(!cqp.contains("-preanalysis"), "cqp must omit preanalysis for {codec}: {cqp}");
+            assert!(!cqp.contains("-max_b_frames"), "non-av1 must omit max_b_frames for {codec}: {cqp}");
+            assert!(!cqp.contains("-aq_mode"), "non-av1 must omit aq_mode for {codec}: {cqp}");
+
+            cfg.video.rate_control = "vbr_peak".into();
+            let vbr = build_args(
+                &cfg,
+                &RunMode::Record {
+                    output_path: PathBuf::from("out.mkv"),
+                },
+            )
+            .join(" ");
+            assert!(vbr.contains("-preanalysis true"), "vbr_peak must emit preanalysis for {codec}: {vbr}");
+        }
     }
 }

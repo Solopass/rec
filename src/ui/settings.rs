@@ -588,6 +588,11 @@ pub fn validate_settings(cfg: &Config) -> Vec<String> {
     if !rtmp.is_empty() && !crate::config::is_valid_rtmp_url(rtmp) {
         issues.push("Stream URL must start with rtmp:// or rtmps://".into());
     }
+    if !cfg.stream.key.trim().is_empty()
+        && cfg.stream.key.trim().chars().any(char::is_whitespace)
+    {
+        issues.push("Stream key must not contain whitespace".into());
+    }
     for (label, dir) in [
         ("Recordings dir", &cfg.output.record_dir),
         ("Replay dir", &cfg.output.replay_dir),
@@ -1223,6 +1228,36 @@ pub fn draw(
                                             "10-bit passthrough requires av1_amf or hevc_amf (falls back to tonemap)",
                                         );
                                     }
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label("HDR backend:");
+                                        let backend_label = if st
+                                            .cfg
+                                            .capture
+                                            .hdr_backend
+                                            .eq_ignore_ascii_case("libplacebo")
+                                        {
+                                            "GPU (libplacebo)"
+                                        } else {
+                                            "CPU (zscale)"
+                                        };
+                                        ui.add_enabled_ui(!locked, |ui| {
+                                            egui::ComboBox::from_id_salt("hdr_backend_combo")
+                                                .selected_text(backend_label)
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(
+                                                        &mut st.cfg.capture.hdr_backend,
+                                                        "zscale".to_string(),
+                                                        "CPU (zscale)",
+                                                    );
+                                                    ui.selectable_value(
+                                                        &mut st.cfg.capture.hdr_backend,
+                                                        "libplacebo".to_string(),
+                                                        "GPU (libplacebo)",
+                                                    );
+                                                });
+                                        });
+                                    });
                                 });
                                 ui.end_row();
 
@@ -1364,10 +1399,14 @@ pub fn draw(
                                     });
                                 if st.cfg.video.codec != codec_before {
                                     crate::config::clamp_qp_for_codec(&mut st.cfg.video);
+                                    if !st.cfg.video.codec.eq_ignore_ascii_case("av1_amf") {
+                                        st.cfg.video.preanalysis = false;
+                                    }
                                 }
                                 ui.end_row();
 
                                 ui.label("Rate control:");
+                                let rc_before = st.cfg.video.rate_control.clone();
                                 egui::ComboBox::from_id_salt("md3_vid_rc")
                                     .selected_text(&st.cfg.video.rate_control)
                                     .show_ui(ui, |ui| {
@@ -1387,6 +1426,12 @@ pub fn draw(
                                             "cbr",
                                         );
                                     });
+                                if st.cfg.video.rate_control != rc_before
+                                    && st.cfg.video.rate_control.eq_ignore_ascii_case("cqp")
+                                {
+                                    st.cfg.video.preencode = false;
+                                    st.cfg.video.preanalysis = false;
+                                }
                                 ui.end_row();
 
                                 ui.label("Bitrate / Max / Buf:");
@@ -1523,19 +1568,29 @@ pub fn draw(
                                         );
                                         ui.end_row();
 
+                                        let is_cqp =
+                                            st.cfg.video.rate_control.eq_ignore_ascii_case("cqp");
+                                        let is_av1 =
+                                            st.cfg.video.codec.eq_ignore_ascii_case("av1_amf");
                                         ui.label("Preencode / Preanalysis:");
                                         ui.horizontal(|ui| {
                                             widgets::md_switch(
                                                 ui,
                                                 t,
                                                 &mut st.cfg.video.preencode,
-                                                !locked,
+                                                !locked && !is_cqp,
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Preencode requires VBR or CBR rate control",
                                             );
                                             widgets::md_switch(
                                                 ui,
                                                 t,
                                                 &mut st.cfg.video.preanalysis,
-                                                !locked,
+                                                !locked && !is_cqp && is_av1,
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Preanalysis requires AV1 (av1_amf) with VBR or CBR rate control",
                                             );
                                         });
                                         ui.end_row();
@@ -3229,6 +3284,35 @@ mod tests {
         assert!(
             issues2.iter().any(|i| i.contains("collides")),
             "expected PTT collision issue, got {issues2:?}"
+        );
+    }
+
+    #[test]
+    fn validate_settings_flags_stream_key_whitespace() {
+        let mut cfg = Config::default();
+        cfg.stream.key = "live key".into();
+        let issues = validate_settings(&cfg);
+        assert!(
+            issues.iter().any(|i| i.contains("Stream key must not contain whitespace")),
+            "expected stream key whitespace issue, got {issues:?}"
+        );
+
+        let mut cfg_nl = Config::default();
+        cfg_nl.stream.key = "live\nkey".into();
+        let issues_nl = validate_settings(&cfg_nl);
+        assert!(
+            issues_nl.iter().any(|i| i.contains("Stream key must not contain whitespace")),
+            "expected stream key newline issue, got {issues_nl:?}"
+        );
+
+        let mut cfg_trimmed = Config::default();
+        cfg_trimmed.stream.key = "  live_123  ".into();
+        let issues_trimmed = validate_settings(&cfg_trimmed);
+        assert!(
+            !issues_trimmed
+                .iter()
+                .any(|i| i.contains("Stream key must not contain whitespace")),
+            "did not expect issue for padded key, got {issues_trimmed:?}"
         );
     }
 

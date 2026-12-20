@@ -211,6 +211,7 @@ pub struct CaptureConfig {
     pub framerate: u32,
     pub hdr_tonemap: bool,
     pub hdr_passthrough: bool,
+    pub hdr_backend: String,
     pub watch_exes: Vec<String>,
     pub profile_rules: Vec<AutoProfileRule>,
 }
@@ -382,6 +383,7 @@ impl Default for CaptureConfig {
             framerate: 60,
             hdr_tonemap: false,
             hdr_passthrough: false,
+            hdr_backend: "zscale".into(),
             watch_exes: Vec::new(),
             profile_rules: Vec::new(),
         }
@@ -523,6 +525,16 @@ impl Config {
         if cfg.capture.hdr_tonemap && cfg.capture.hdr_passthrough {
             cfg.capture.hdr_passthrough = false;
         }
+        cfg.capture.hdr_backend = if cfg
+            .capture
+            .hdr_backend
+            .trim()
+            .eq_ignore_ascii_case("libplacebo")
+        {
+            "libplacebo".into()
+        } else {
+            "zscale".into()
+        };
         if cfg.stream.output_fps > 0 {
             cfg.stream.output_fps = cfg.stream.output_fps.clamp(15, 120);
         }
@@ -597,6 +609,13 @@ impl Config {
         let default_video = VideoConfig::default();
         trim_or_default(&mut cfg.video.codec, default_video.codec);
         trim_or_default(&mut cfg.video.rate_control, default_video.rate_control);
+        if cfg.video.rate_control.eq_ignore_ascii_case("cqp") {
+            cfg.video.preencode = false;
+            cfg.video.preanalysis = false;
+        }
+        if !cfg.video.codec.eq_ignore_ascii_case("av1_amf") {
+            cfg.video.preanalysis = false;
+        }
         trim_or_default(&mut cfg.video.bitrate, default_video.bitrate);
         trim_or_default(&mut cfg.video.max_bitrate, default_video.max_bitrate);
         trim_or_default(&mut cfg.video.bufsize, cfg.video.max_bitrate.clone());
@@ -1126,6 +1145,23 @@ hdr_passthrough = true
         let cfg_pass = Config::load(&path).unwrap();
         assert!(!cfg_pass.capture.hdr_tonemap);
         assert!(cfg_pass.capture.hdr_passthrough);
+        assert_eq!(cfg_pass.capture.hdr_backend, "zscale");
+
+        let raw_lp = r#"
+[capture]
+hdr_backend = " LibPlacebo "
+"#;
+        fs::write(&path, raw_lp).unwrap();
+        let cfg_lp = Config::load(&path).unwrap();
+        assert_eq!(cfg_lp.capture.hdr_backend, "libplacebo");
+
+        let raw_bad = r#"
+[capture]
+hdr_backend = "unknown_backend"
+"#;
+        fs::write(&path, raw_bad).unwrap();
+        let cfg_bad = Config::load(&path).unwrap();
+        assert_eq!(cfg_bad.capture.hdr_backend, "zscale");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1364,6 +1400,54 @@ audio_bitrate = " 128k "
         assert_eq!(cfg.stream.max_bitrate, "6M");
         assert_eq!(cfg.stream.bufsize, "6M");
         assert_eq!(cfg.stream.audio_bitrate, "128k");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_secret_handles_whitespace_padded_secret() {
+        assert_eq!(
+            redact_secret("rtmp://a.twitch.tv/app/live_123456", "  live_123456  "),
+            "rtmp://a.twitch.tv/app/***"
+        );
+        assert_eq!(
+            redact_secret("rtmp://a.twitch.tv/app/live_123456", "   "),
+            "rtmp://a.twitch.tv/app/live_123456"
+        );
+    }
+
+    #[test]
+    fn load_clears_preencode_and_preanalysis_for_incompatible_modes() {
+        let dir = std::env::temp_dir().join(format!(
+            "rec_cfg_preanalysis_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cqp_path = dir.join("cqp.toml");
+        fs::write(
+            &cqp_path,
+            "[video]\ncodec = \"av1_amf\"\nrate_control = \"cqp\"\npreencode = true\npreanalysis = true\n",
+        )
+        .unwrap();
+        let cqp_cfg = Config::load(&cqp_path).unwrap();
+        assert!(!cqp_cfg.video.preencode);
+        assert!(!cqp_cfg.video.preanalysis);
+
+        for codec in ["h264_amf", "hevc_amf"] {
+            let path = dir.join(format!("{codec}.toml"));
+            fs::write(
+                &path,
+                format!(
+                    "[video]\ncodec = \"{codec}\"\nrate_control = \"vbr_peak\"\npreencode = true\npreanalysis = true\n"
+                ),
+            )
+            .unwrap();
+            let cfg = Config::load(&path).unwrap();
+            assert!(cfg.video.preencode);
+            assert!(!cfg.video.preanalysis);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

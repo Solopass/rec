@@ -32,6 +32,8 @@ function Test-FfmpegCapabilities {
         $filtersExit = $LASTEXITCODE
         $encoders = (& $ffmpegCmd.Source -hide_banner -encoders 2>$null)
         $encodersExit = $LASTEXITCODE
+        & $ffprobeCmd.Source -version 2>$null | Out-Null
+        $ffprobeExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
@@ -41,6 +43,13 @@ function Test-FfmpegCapabilities {
             Ok      = $false
             Missing = @("working ffmpeg binary (exit code $code)")
             Source  = $ffmpegCmd.Source
+        }
+    }
+    if ($ffprobeExit -ne 0) {
+        return [pscustomobject]@{
+            Ok      = $false
+            Missing = @("working ffprobe binary (exit code $ffprobeExit)")
+            Source  = $ffprobeCmd.Source
         }
     }
     $filterNames = @{}
@@ -87,7 +96,7 @@ if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
 
 if (-not $Yes) {
     $reply = Read-Host "Install Gyan.FFmpeg (full AMF build) via winget now? [y/N]"
-    if ($reply -notmatch '^(y|yes)$') {
+    if ($reply.Trim() -notmatch '^(y|yes)$') {
         Write-Host "Cancelled."
         exit 1
     }

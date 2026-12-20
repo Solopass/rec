@@ -227,12 +227,21 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Commands::Screenshot { out } => {
-            let path = ffmpeg::take_screenshot(&cfg, out)?;
+            let monitors = windows_enum::list_monitors();
+            let monitor_hdr =
+                windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+            let path = ffmpeg::take_screenshot_with_hdr(&cfg, out, monitor_hdr)?;
             println!("saved screenshot -> {}", path.display());
             Ok(())
         }
         Commands::DryRun => {
-            println!("{}", ffmpeg::format_command_preview(&cfg));
+            let monitors = windows_enum::list_monitors();
+            let monitor_hdr =
+                windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+            println!(
+                "{}",
+                ffmpeg::format_command_preview_with_hdr(&cfg, monitor_hdr)
+            );
             Ok(())
         }
         Commands::Stream => run_stream(&cfg, &stop_flag),
@@ -328,9 +337,12 @@ fn run_record(
         }
         ptt.sync_process(&proc);
         if last_print.elapsed() >= Duration::from_millis(500) {
-            let t = telemetry.sample(Some(proc.pid()));
+            let t = telemetry
+                .sample(Some(proc.pid()))
+                .with_audio_stats(proc.audio_stats());
+            let aud_suffix = t.format_audio_suffix().unwrap_or_default();
             let line = format!(
-                "{} | CPU {:>4.1}% | FF {:.0} MB",
+                "{} | CPU {:>4.1}% | FF {:.0} MB{aud_suffix}",
                 proc.stats().format_line("REC"),
                 t.sys_cpu_pct,
                 t.ffmpeg_mem_mb

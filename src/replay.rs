@@ -194,6 +194,8 @@ pub fn save_clip(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "+genpts",
             "-f",
             "concat",
             "-safe",

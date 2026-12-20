@@ -249,15 +249,39 @@ impl RecState {
         }
     }
 
+    pub(crate) fn warn_if_hdr_auto_tonemap(&mut self) {
+        static HDR_AUTO_TONEMAP_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        self.warn_if_hdr_auto_tonemap_with(&HDR_AUTO_TONEMAP_WARNED);
+    }
+
+    pub(crate) fn warn_if_hdr_auto_tonemap_with(&mut self, warned: &std::sync::atomic::AtomicBool) {
+        if self.monitors.is_empty() {
+            self.monitors = crate::windows_enum::list_monitors();
+        }
+        let hdr_active =
+            crate::windows_enum::monitor_hdr_active(&self.monitors, self.cfg.capture.monitor_index);
+        if hdr_active && !self.cfg.capture.hdr_tonemap && !self.cfg.capture.hdr_passthrough {
+            if !warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let msg = "HDR is active on target monitor — auto-tonemapping HDR to SDR to prevent color wrap-around";
+                self.log(msg);
+                self.push_toast(msg, ToastKind::Warning);
+            }
+        } else {
+            warned.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn start_record(&mut self) {
         if self.proc.is_some() || self.stopping {
             return;
         }
         self.check_low_disk_space();
-        self.cancel_mic_check();
+        self.cancel_mic_check_for_capture();
         self.stop_idle_monitors();
         self.warn_if_process_loopback_unsupported();
         self.warn_if_process_loopback_unresolved();
+        self.warn_if_hdr_auto_tonemap();
         let out = match session::make_recording_path(&self.cfg) {
             Ok(p) => p,
             Err(msg) => {
@@ -298,10 +322,11 @@ impl RecState {
             return;
         }
         self.check_low_disk_space();
-        self.cancel_mic_check();
+        self.cancel_mic_check_for_capture();
         self.stop_idle_monitors();
         self.warn_if_process_loopback_unsupported();
         self.warn_if_process_loopback_unresolved();
+        self.warn_if_hdr_auto_tonemap();
         let replay_dir = self
             .cfg
             .resolve_output_dir(&self.cfg.output.replay_dir, "replay_buffer");
@@ -362,6 +387,12 @@ impl RecState {
             self.push_toast(msg, ToastKind::Warning);
             return;
         }
+        if self.cfg.stream.key.trim().chars().any(char::is_whitespace) {
+            let msg = "Stream key must not contain whitespace";
+            self.log(msg);
+            self.push_toast(msg, ToastKind::Error);
+            return;
+        }
         if !self.cfg.stream.output_resolution.trim().is_empty()
             && crate::config::parse_resolution(&self.cfg.stream.output_resolution).is_none()
         {
@@ -405,10 +436,11 @@ impl RecState {
             self.push_toast(msg, ToastKind::Error);
             return;
         }
-        self.cancel_mic_check();
+        self.cancel_mic_check_for_capture();
         self.stop_idle_monitors();
         self.warn_if_process_loopback_unsupported();
         self.warn_if_process_loopback_unresolved();
+        self.warn_if_hdr_auto_tonemap();
         let target = format!(
             "{}/{}",
             self.cfg.stream.rtmp_url.trim().trim_end_matches('/'),
@@ -494,7 +526,7 @@ impl RecState {
                     .and_then(|path| fs::metadata(path).ok())
                     .map(|m| m.len());
                 let (pruned, over_cap_pinned) =
-                    if prev_kind == ActiveKind::Recording && max_gb > 0.0 {
+                    if prev_kind == ActiveKind::Recording && max_gb.is_finite() && max_gb > 0.0 {
                         replay::enforce_storage_cap_with_status(
                             &rec_dir,
                             &clip_dir,
@@ -932,6 +964,48 @@ impl RecState {
             wake();
         });
         true
+    }
+
+    fn cancel_mic_check_for_capture(&mut self) {
+        let Some(rx) = self.mic_check_rx.as_ref() else {
+            return;
+        };
+        if let Some(cancel) = &self.mic_check_cancel {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        crate::audio::stop_wav_playback();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut finished = false;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(super::MicCheckEvent::Phase(_, _, _)) => {}
+                Ok(super::MicCheckEvent::Done(check_gen, _)) => {
+                    if check_gen == self.mic_check_gen {
+                        finished = true;
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+        if finished {
+            self.mic_check_rx = None;
+            self.mic_check_stage = None;
+            self.mic_check_cancel = None;
+            if let Some(wav) = self.mic_check_wav.take() {
+                let _ = fs::remove_file(wav);
+            }
+        } else {
+            self.mic_check_wav = None;
+        }
     }
 
     pub(crate) fn cancel_mic_check(&mut self) {

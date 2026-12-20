@@ -564,8 +564,9 @@ impl RecState {
                     if let Some(err) = audio_err {
                         self.log(format!("Audio: {err}"));
                     }
-                    let should_prune =
-                        prev_kind == ActiveKind::Recording && self.cfg.output.max_storage_gb > 0.0;
+                    let should_prune = prev_kind == ActiveKind::Recording
+                        && self.cfg.output.max_storage_gb.is_finite()
+                        && self.cfg.output.max_storage_gb > 0.0;
                     if exited_proc.is_some() || should_prune {
                         let rec_dir = self
                             .cfg
@@ -885,7 +886,7 @@ impl RecState {
             loop {
                 match rx.try_recv() {
                     Ok(super::MicCheckEvent::Phase(check_gen, stage, msg)) => {
-                        if check_gen != self.mic_check_gen {
+                        if check_gen != self.mic_check_gen || self.kind != ActiveKind::Idle {
                             continue;
                         }
                         self.mic_check_stage = Some(stage);
@@ -902,15 +903,19 @@ impl RecState {
                         self.mic_check_wav = None;
                         match res {
                             Ok(()) => {
-                                self.status_banner = "Mic check complete".into();
-                                self.log("5s mic check complete");
-                                self.push_toast("Mic check complete", ToastKind::Success);
+                                if self.kind == ActiveKind::Idle {
+                                    self.status_banner = "Mic check complete".into();
+                                    self.log("5s mic check complete");
+                                    self.push_toast("Mic check complete", ToastKind::Success);
+                                }
                             }
                             Err(e) => {
                                 if e.contains("cancelled") {
-                                    self.status_banner = "Mic check cancelled".into();
-                                    self.log("Mic check cancelled");
-                                } else {
+                                    if self.kind == ActiveKind::Idle {
+                                        self.status_banner = "Mic check cancelled".into();
+                                        self.log("Mic check cancelled");
+                                    }
+                                } else if self.kind == ActiveKind::Idle {
                                     let msg = format!("Mic check failed: {e}");
                                     self.status_banner = msg.clone();
                                     self.log(msg.clone());
@@ -928,7 +933,9 @@ impl RecState {
                         if let Some(wav) = self.mic_check_wav.take() {
                             let _ = std::fs::remove_file(wav);
                         }
-                        if self.status_banner == "Stopping mic check..." {
+                        if self.kind == ActiveKind::Idle
+                            && self.status_banner == "Stopping mic check..."
+                        {
                             self.status_banner = "Mic check cancelled".into();
                         }
                         dirty = true;
@@ -1356,7 +1363,11 @@ impl RecState {
 
         if self.last_sample.elapsed() >= Duration::from_millis(500) {
             let pid = self.proc.as_ref().map(|p| p.pid());
-            self.last_telemetry = self.telemetry.sample(pid);
+            let mut snap = self.telemetry.sample(pid);
+            if let Some(p) = &self.proc {
+                snap = snap.with_audio_stats(p.audio_stats());
+            }
+            self.last_telemetry = snap;
             self.last_sample = Instant::now();
             self.telemetry_seq = self.telemetry_seq.wrapping_add(1);
             if !self.window_hidden && !minimized {
@@ -1741,7 +1752,7 @@ impl eframe::App for RecApp {
         drop(idle_mic);
         if let Some(mut p) = proc_to_stop {
             let _ = p.stop(Duration::from_secs(5));
-            if prev_kind == ActiveKind::Recording && max_gb > 0.0 {
+            if prev_kind == ActiveKind::Recording && max_gb.is_finite() && max_gb > 0.0 {
                 let _ = replay::enforce_storage_cap(
                     &rec_dir,
                     &clip_dir,
@@ -1950,6 +1961,29 @@ mod tests {
     }
 
     #[test]
+    fn late_mic_check_cancel_does_not_overwrite_banner_during_active_capture() {
+        let mut st = RecState::make_test_state(PathBuf::from("rec.toml"), Config::default());
+        let (tx, rx) = std::sync::mpsc::channel::<MicCheckEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        st.kind = ActiveKind::Recording;
+        st.status_banner = "Recording".into();
+        st.mic_check_gen = 4;
+        st.mic_check_rx = Some(rx);
+        st.mic_check_stage = Some(MicCheckStage::Recording);
+        st.mic_check_cancel = Some(Arc::clone(&cancel));
+
+        tx.send(MicCheckEvent::Done(4, Err("Mic check cancelled".into())))
+            .unwrap();
+        let ctx = eframe::egui::Context::default();
+        st.tick_background(&ctx);
+
+        assert!(st.mic_check_rx.is_none());
+        assert!(st.mic_check_stage.is_none());
+        assert!(st.mic_check_cancel.is_none());
+        assert_eq!(st.status_banner, "Recording");
+    }
+
+    #[test]
     fn sync_idle_monitors_stops_during_mic_check_and_resyncs_live_params() {
         let mut st = RecState::make_test_state(PathBuf::from("rec.toml"), Config::default());
         st.cfg.audio.enabled = true;
@@ -2018,6 +2052,46 @@ mod tests {
             st.pending_toasts
                 .iter()
                 .any(|t| t.kind == ToastKind::Info && t.message.contains("5s"))
+        );
+    }
+
+    #[test]
+    fn hdr_auto_tonemap_warns_once_and_leaves_saved_cfg_clean() {
+        let mut st = RecState::make_test_state(PathBuf::from("rec.toml"), Config::default());
+        st.monitors = vec![crate::windows_enum::MonitorEntry {
+            index: 0,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+            is_hdr_active: true,
+            name: "\\\\.\\DISPLAY1".into(),
+        }];
+        st.cfg.capture.monitor_index = 0;
+        st.cfg.capture.hdr_tonemap = false;
+        st.cfg.capture.hdr_passthrough = false;
+
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        st.warn_if_hdr_auto_tonemap_with(&warned);
+        assert_eq!(
+            st.pending_toasts
+                .iter()
+                .filter(|t| t.kind == ToastKind::Warning && t.message.contains("auto-tonemapping"))
+                .count(),
+            1
+        );
+        assert!(!st.saved_cfg.capture.hdr_tonemap);
+        assert!(!st.cfg.capture.hdr_tonemap);
+
+        // Second call is rate-limited while HDR remains active.
+        st.warn_if_hdr_auto_tonemap_with(&warned);
+        assert_eq!(
+            st.pending_toasts
+                .iter()
+                .filter(|t| t.kind == ToastKind::Warning && t.message.contains("auto-tonemapping"))
+                .count(),
+            1
         );
     }
 }

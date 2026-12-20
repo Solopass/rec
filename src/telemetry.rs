@@ -12,6 +12,56 @@ pub struct TelemetrySnapshot {
     pub gpu_3d_pct: f64,
     pub gpu_vcn_pct: f64,
     pub gpu_vram_gb: f64,
+    pub audio_silence_frames: u64,
+    pub audio_write_retries: u64,
+    pub audio_reconnects: u64,
+}
+
+impl TelemetrySnapshot {
+    pub fn with_audio_stats(mut self, stats: crate::audio::AudioPipeStats) -> Self {
+        self.audio_silence_frames = stats.silence_frames;
+        self.audio_write_retries = stats.write_retries;
+        self.audio_reconnects = stats.reconnects;
+        self
+    }
+
+    pub fn has_audio_issues(&self) -> bool {
+        self.audio_silence_frames > 0 || self.audio_write_retries > 0 || self.audio_reconnects > 0
+    }
+
+    pub fn format_audio_label(&self) -> Option<String> {
+        if !self.has_audio_issues() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(3);
+        if self.audio_silence_frames > 0 {
+            parts.push(format!("sil:{}", self.audio_silence_frames));
+        }
+        if self.audio_write_retries > 0 {
+            parts.push(format!("retry:{}", self.audio_write_retries));
+        }
+        if self.audio_reconnects > 0 {
+            parts.push(format!("rec:{}", self.audio_reconnects));
+        }
+        Some(format!("Audio: {}", parts.join(" ")))
+    }
+
+    pub fn format_audio_suffix(&self) -> Option<String> {
+        if !self.has_audio_issues() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(3);
+        if self.audio_silence_frames > 0 {
+            parts.push(format!("sil:{}", self.audio_silence_frames));
+        }
+        if self.audio_write_retries > 0 {
+            parts.push(format!("retry:{}", self.audio_write_retries));
+        }
+        if self.audio_reconnects > 0 {
+            parts.push(format!("rec:{}", self.audio_reconnects));
+        }
+        Some(format!(" | AUD {}", parts.join(" ")))
+    }
 }
 
 pub struct TelemetryMonitor {
@@ -111,6 +161,9 @@ impl TelemetryMonitor {
             gpu_3d_pct,
             gpu_vcn_pct,
             gpu_vram_gb,
+            audio_silence_frames: 0,
+            audio_write_retries: 0,
+            audio_reconnects: 0,
         }
     }
 
@@ -371,6 +424,27 @@ mod tests {
         assert_eq!(
             find_first_matching_exe(&rules, vec!["notepad.exe".into()]),
             None
+        );
+    }
+
+    #[test]
+    fn audio_stats_suffix_omitted_when_clean_and_formatted_when_nonzero() {
+        let clean = TelemetrySnapshot::default();
+        assert!(!clean.has_audio_issues());
+        assert_eq!(clean.format_audio_suffix(), None);
+
+        let dirty = clean.with_audio_stats(crate::audio::AudioPipeStats {
+            silence_frames: 12,
+            write_retries: 3,
+            reconnects: 1,
+        });
+        assert!(dirty.has_audio_issues());
+        assert_eq!(dirty.audio_silence_frames, 12);
+        assert_eq!(dirty.audio_write_retries, 3);
+        assert_eq!(dirty.audio_reconnects, 1);
+        assert_eq!(
+            dirty.format_audio_suffix().as_deref(),
+            Some(" | AUD sil:12 retry:3 rec:1")
         );
     }
 }

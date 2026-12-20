@@ -380,6 +380,9 @@ fn draw_telemetry_row(st: &RecState, ui_state: &UiState, t: &Tokens, ui: &mut eg
     } else {
         None
     };
+    let audio_warn = active
+        .then(|| st.last_telemetry.format_audio_label())
+        .flatten();
 
     if cols == 4 {
         ui.columns(4, |c| {
@@ -407,7 +410,7 @@ fn draw_telemetry_row(st: &RecState, ui_state: &UiState, t: &Tokens, ui: &mut eg
                 t,
                 "Memory & CPU",
                 &mem_cpu,
-                None,
+                audio_warn.as_deref(),
                 None,
                 t.on_surface,
             );
@@ -441,7 +444,7 @@ fn draw_telemetry_row(st: &RecState, ui_state: &UiState, t: &Tokens, ui: &mut eg
                 t,
                 "Memory & CPU",
                 &mem_cpu,
-                None,
+                audio_warn.as_deref(),
                 None,
                 t.on_surface,
             );
