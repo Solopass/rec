@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Runs a matrix of `rec` screenshots/previews and short test encodes and writes a side-by-side HTML + JSON comparison report.
 .DESCRIPTION
@@ -104,17 +104,33 @@ function Apply-MonitorOverride {
 
 function Invoke-Rec {
     param([string[]]$RecArgs)
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $outLines = & $exeFull @RecArgs 2>&1
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevPref
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $quotedArgs = $RecArgs | ForEach-Object {
+        if ($_ -eq "" -or $_ -match '[\s"]') {
+            $escaped = [regex]::Replace($_, '(\\*)"', '$1$1\"')
+            $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+            '"' + $escaped + '"'
+        } else {
+            $_
+        }
     }
-    [pscustomobject]@{
-        ExitCode = $code
-        Output   = ($outLines | Out-String).Trim()
+    try {
+        $proc = Start-Process -FilePath $exeFull -ArgumentList $quotedArgs `
+            -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $stdout = if (Test-Path $outFile) { [System.IO.File]::ReadAllText($outFile) } else { "" }
+        $stderr = if (Test-Path $errFile) { [System.IO.File]::ReadAllText($errFile) } else { "" }
+        $parts = @()
+        if ($stdout.Trim() -ne "") { $parts += $stdout.Trim() }
+        if ($stderr.Trim() -ne "") { $parts += $stderr.Trim() }
+        $combined = $parts -join "`n"
+        [pscustomobject]@{
+            ExitCode = [int]$proc.ExitCode
+            Output   = $combined
+        }
+    } finally {
+        Remove-Item -Path $outFile, $errFile -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -310,7 +326,7 @@ foreach ($v in $variants) {
 }
 
 $jsonPath = Join-Path $outFull "results.json"
-ConvertTo-Json -InputObject @($results) -Depth 5 | Set-Content -Path $jsonPath -Encoding UTF8
+ConvertTo-Json -InputObject ($results.ToArray()) -Depth 5 | Set-Content -Path $jsonPath -Encoding UTF8
 
 function HtmlEnc([string]$s) {
     if ($null -eq $s) { return "" }

@@ -904,6 +904,24 @@ fn resolve_capture_hdr_mode(
     }
 }
 
+/// Strip HDR-only capture flags when targeting a confirmed SDR monitor in desktop mode,
+/// returning a warning message when a fallback was applied.
+pub fn sanitize_hdr_for_monitor(cfg: &Config, monitor_hdr_active: bool) -> (Config, Option<String>) {
+    let is_desktop = cfg.capture.mode.trim().eq_ignore_ascii_case("desktop");
+    if is_desktop && !monitor_hdr_active && (cfg.capture.hdr_tonemap || cfg.capture.hdr_passthrough)
+    {
+        let mut effective = cfg.clone();
+        effective.capture.hdr_tonemap = false;
+        effective.capture.hdr_passthrough = false;
+        let msg = format!(
+            "Monitor {} is SDR-only; falling back from HDR mode to SDR capture",
+            cfg.capture.monitor_index
+        );
+        return (effective, Some(msg));
+    }
+    (cfg.clone(), None)
+}
+
 fn append_hdr_passthrough_args(args: &mut Vec<String>) {
     args.extend([
         "-pix_fmt".into(),
@@ -1312,7 +1330,15 @@ pub fn capture_preview_frame(cfg: &Config) -> Result<Vec<u8>, String> {
     let monitors = crate::windows_enum::list_monitors();
     let monitor_hdr_active =
         crate::windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
-    let args = build_preview_frame_args(cfg, monitor_hdr_active, cfg.ui.preview_width);
+    let (effective_cfg, hdr_warn) = if !monitors.is_empty() {
+        sanitize_hdr_for_monitor(cfg, monitor_hdr_active)
+    } else {
+        (cfg.clone(), None)
+    };
+    if let Some(msg) = hdr_warn {
+        eprintln!("warning: {msg}");
+    }
+    let args = build_preview_frame_args(&effective_cfg, monitor_hdr_active, cfg.ui.preview_width);
     let output = ffmpeg_command()
         .args(&args)
         .stdin(Stdio::null())
@@ -1322,17 +1348,27 @@ pub fn capture_preview_frame(cfg: &Config) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("failed to run ffmpeg preview: {e}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
+        let tail = format_ffmpeg_stderr_tail(&stderr);
+        return Err(if tail.is_empty() {
             format!("preview exited with {}", output.status)
         } else {
-            msg.lines().last().unwrap_or(msg).to_string()
+            tail
         });
     }
     if output.stdout.is_empty() {
         return Err("preview returned empty frame".into());
     }
     Ok(output.stdout)
+}
+
+fn format_ffmpeg_stderr_tail(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(8);
+    lines[start..].join(" | ")
 }
 
 /// Build FFmpeg args for a short video-only test encode using the active encoder and HDR settings.
@@ -1382,7 +1418,15 @@ pub fn run_test_encode_to(
     let monitors = crate::windows_enum::list_monitors();
     let monitor_hdr_active =
         crate::windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
-    let args = build_test_encode_args(cfg, out_path, monitor_hdr_active, secs);
+    let (effective_cfg, hdr_warn) = if !monitors.is_empty() {
+        sanitize_hdr_for_monitor(cfg, monitor_hdr_active)
+    } else {
+        (cfg.clone(), None)
+    };
+    if let Some(msg) = hdr_warn {
+        eprintln!("warning: {msg}");
+    }
+    let args = build_test_encode_args(&effective_cfg, out_path, monitor_hdr_active, secs);
     let output = ffmpeg_command()
         .args(&args)
         .stdin(Stdio::null())
@@ -1393,11 +1437,11 @@ pub fn run_test_encode_to(
     if !output.status.success() {
         let _ = std::fs::remove_file(out_path);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
+        let tail = format_ffmpeg_stderr_tail(&stderr);
+        return Err(if tail.is_empty() {
             format!("test encode exited with {}", output.status)
         } else {
-            msg.lines().last().unwrap_or(msg).to_string()
+            tail
         });
     }
     let size_bytes = std::fs::metadata(out_path)
@@ -2292,6 +2336,28 @@ Encoders:
         assert!(test_joined.contains("-t 5 -f matroska"));
         assert!(test_joined.contains("rec_test_encode.mkv"));
         assert!(!test_joined.contains("-i pipe:"));
+    }
+
+    #[test]
+    fn sanitize_hdr_for_monitor_falls_back_on_sdr_desktop_only() {
+        let mut cfg = Config::default();
+        cfg.capture.mode = "desktop".into();
+        cfg.capture.monitor_index = 1;
+        cfg.capture.hdr_passthrough = true;
+
+        let (eff_sdr, warn_sdr) = sanitize_hdr_for_monitor(&cfg, false);
+        assert!(!eff_sdr.capture.hdr_passthrough);
+        assert!(!eff_sdr.capture.hdr_tonemap);
+        assert!(warn_sdr.is_some());
+
+        let (eff_hdr, warn_hdr) = sanitize_hdr_for_monitor(&cfg, true);
+        assert!(eff_hdr.capture.hdr_passthrough);
+        assert!(warn_hdr.is_none());
+
+        cfg.capture.mode = "window".into();
+        let (eff_win, warn_win) = sanitize_hdr_for_monitor(&cfg, false);
+        assert!(eff_win.capture.hdr_passthrough);
+        assert!(warn_win.is_none());
     }
 
     #[test]

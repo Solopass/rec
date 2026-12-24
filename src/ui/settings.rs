@@ -1282,15 +1282,59 @@ pub fn draw(
                                 ui.end_row();
 
                                 ui.label("HDR processing:");
+                                let is_desktop_mode = st
+                                    .cfg
+                                    .capture
+                                    .mode
+                                    .trim()
+                                    .eq_ignore_ascii_case("desktop");
+                                let monitor_hdr_active = crate::windows_enum::monitor_hdr_active(
+                                    &st.monitors,
+                                    st.cfg.capture.monitor_index,
+                                );
+                                let hdr_blocked_by_sdr =
+                                    is_desktop_mode && !st.monitors.is_empty() && !monitor_hdr_active;
+                                let hdr_controls_enabled = !locked && !hdr_blocked_by_sdr;
                                 ui.vertical(|ui| {
+                                    if hdr_blocked_by_sdr {
+                                        let msg = if st.cfg.capture.hdr_tonemap
+                                            || st.cfg.capture.hdr_passthrough
+                                        {
+                                            format!(
+                                                "Monitor {} is SDR-only — HDR settings are disabled here and will fall back to SDR on capture",
+                                                st.cfg.capture.monitor_index
+                                            )
+                                        } else {
+                                            format!(
+                                                "Monitor {} is SDR-only — select an HDR-active monitor to enable HDR settings",
+                                                st.cfg.capture.monitor_index
+                                            )
+                                        };
+                                        ui.colored_label(t.warning, msg);
+                                        ui.add_space(2.0);
+                                    } else if is_desktop_mode && monitor_hdr_active {
+                                        ui.colored_label(
+                                            t.success,
+                                            format!(
+                                                "Monitor {} has HDR active",
+                                                st.cfg.capture.monitor_index
+                                            ),
+                                        );
+                                        ui.add_space(2.0);
+                                    }
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label("HDR -> SDR tonemap");
                                         if widgets::md_switch(
                                             ui,
                                             t,
                                             &mut st.cfg.capture.hdr_tonemap,
-                                            !locked,
+                                            hdr_controls_enabled,
                                         )
+                                        .on_disabled_hover_text(if hdr_blocked_by_sdr {
+                                            "Selected monitor is SDR-only"
+                                        } else {
+                                            "Stop recording to change HDR settings"
+                                        })
                                         .changed()
                                             && st.cfg.capture.hdr_tonemap
                                         {
@@ -1302,15 +1346,21 @@ pub fn draw(
                                             ui,
                                             t,
                                             &mut st.cfg.capture.hdr_passthrough,
-                                            !locked,
+                                            hdr_controls_enabled,
                                         )
+                                        .on_disabled_hover_text(if hdr_blocked_by_sdr {
+                                            "Selected monitor is SDR-only"
+                                        } else {
+                                            "Stop recording to change HDR settings"
+                                        })
                                         .changed()
                                             && st.cfg.capture.hdr_passthrough
                                         {
                                             st.cfg.capture.hdr_tonemap = false;
                                         }
                                     });
-                                    if st.cfg.capture.hdr_passthrough
+                                    if !hdr_blocked_by_sdr
+                                        && st.cfg.capture.hdr_passthrough
                                         && !st.cfg.video.codec.eq_ignore_ascii_case("av1_amf")
                                         && !st.cfg.video.codec.eq_ignore_ascii_case("hevc_amf")
                                     {
@@ -1332,7 +1382,7 @@ pub fn draw(
                                         } else {
                                             "CPU (zscale)"
                                         };
-                                        ui.add_enabled_ui(!locked, |ui| {
+                                        ui.add_enabled_ui(hdr_controls_enabled, |ui| {
                                             egui::ComboBox::from_id_salt("hdr_backend_combo")
                                                 .selected_text(backend_label)
                                                 .show_ui(ui, |ui| {
