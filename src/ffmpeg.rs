@@ -723,9 +723,10 @@ pub fn build_args_with_pipe_and_hdr(
         args.extend(["-map".into(), "0:a".into()]);
     }
 
+    let hw_input_frames = !video_filter.contains("hwdownload");
     match mode {
         RunMode::Record { output_path } => {
-            append_video_args(&mut args, &cfg.video, cfg.video.gop);
+            append_video_args(&mut args, &cfg.video, cfg.video.gop, hw_input_frames);
             if hdr_mode == CaptureHdrMode::Passthrough10Bit {
                 append_hdr_passthrough_args(&mut args);
             } else {
@@ -758,7 +759,7 @@ pub fn build_args_with_pipe_and_hdr(
                 1
             };
             let replay_gop = (cfg.capture.framerate.max(1) * gop_secs).max(1);
-            append_video_args(&mut args, &cfg.video, replay_gop);
+            append_video_args(&mut args, &cfg.video, replay_gop, hw_input_frames);
             if hdr_mode == CaptureHdrMode::Passthrough10Bit {
                 append_hdr_passthrough_args(&mut args);
             } else {
@@ -798,7 +799,7 @@ pub fn build_args_with_pipe_and_hdr(
             stream_video.bufsize = cfg.stream.bufsize.clone();
             stream_video.preencode = false;
             stream_video.preanalysis = false;
-            append_video_args(&mut args, &stream_video, cfg.stream.gop);
+            append_video_args(&mut args, &stream_video, cfg.stream.gop, hw_input_frames);
             // Stream mode always resolves to SDR or TonemapSdr (never Passthrough10Bit).
             append_sdr_color_args(&mut args);
             if cfg.stream.output_fps > 0 && cfg.stream.output_fps < cfg.capture.framerate.max(1) {
@@ -1043,7 +1044,12 @@ fn escape_filter_val(val: &str) -> String {
         .replace('\'', r"'\\\''")
 }
 
-fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
+fn append_video_args(
+    args: &mut Vec<String>,
+    v: &VideoConfig,
+    gop: u32,
+    hw_input_frames: bool,
+) {
     let codec = v.codec.trim();
     let rate_control = v.rate_control.trim();
     args.extend(["-c:v".into(), codec.into()]);
@@ -1102,7 +1108,9 @@ fn append_video_args(args: &mut Vec<String>, v: &VideoConfig, gop: u32) {
             "-pa_taq_mode".into(),
             v.pa_taq_mode.to_string(),
         ]);
-        if v.preanalysis && !rate_control.eq_ignore_ascii_case("cqp") {
+        // AMF encoder->Init() fails with error 4 (AVERROR_BUG) when -preanalysis true is used
+        // with direct GPU frames (vsrc_amf or gfxcapture without hwdownload).
+        if v.preanalysis && !rate_control.eq_ignore_ascii_case("cqp") && !hw_input_frames {
             args.extend(["-preanalysis".into(), "true".into()]);
         }
     }
@@ -2143,7 +2151,7 @@ Encoders:
     }
 
     #[test]
-    fn av1_preanalysis_omitted_in_cqp_and_emitted_in_vbr_peak() {
+    fn av1_preanalysis_omitted_in_cqp_and_hw_frames_and_emitted_after_hwdownload() {
         let mut cfg = Config::default();
         cfg.video.codec = "av1_amf".into();
         cfg.video.preanalysis = true;
@@ -2161,16 +2169,34 @@ Encoders:
             "expected -preanalysis omitted in cqp mode, got {cqp_args:?}"
         );
 
+        // SDR vsrc_amf passes direct GPU frames to AMF, which rejects -preanalysis true (error 4).
         cfg.video.rate_control = "vbr_peak".into();
-        let vbr_args = build_args(
+        let sdr_hw_args = build_args(
             &cfg,
             &RunMode::Record {
                 output_path: PathBuf::from("out.mkv"),
             },
         );
         assert!(
-            vbr_args.windows(2).any(|w| w == ["-preanalysis", "true"]),
-            "expected -preanalysis true in vbr_peak mode, got {vbr_args:?}"
+            !sdr_hw_args.iter().any(|a| a == "-preanalysis"),
+            "expected -preanalysis omitted for direct GPU frames, got {sdr_hw_args:?}"
+        );
+
+        // HDR tonemap path hwdownloads to system-memory nv12, where -preanalysis true works.
+        let vbr_hwdown_args = build_args_with_pipe_and_hdr(
+            &cfg,
+            &RunMode::Record {
+                output_path: PathBuf::from("out.mkv"),
+            },
+            None,
+            None,
+            true,
+        );
+        assert!(
+            vbr_hwdown_args
+                .windows(2)
+                .any(|w| w == ["-preanalysis", "true"]),
+            "expected -preanalysis true after hwdownload in vbr_peak mode, got {vbr_hwdown_args:?}"
         );
 
         cfg.stream.codec = "av1_amf".into();
@@ -2422,14 +2448,32 @@ Encoders:
             assert!(!cqp.contains("-aq_mode"), "non-av1 must omit aq_mode for {codec}: {cqp}");
 
             cfg.video.rate_control = "vbr_peak".into();
-            let vbr = build_args(
+            let vbr_hw = build_args(
                 &cfg,
                 &RunMode::Record {
                     output_path: PathBuf::from("out.mkv"),
                 },
             )
             .join(" ");
-            assert!(vbr.contains("-preanalysis true"), "vbr_peak must emit preanalysis for {codec}: {vbr}");
+            assert!(
+                !vbr_hw.contains("-preanalysis"),
+                "direct GPU frames must omit preanalysis for {codec}: {vbr_hw}"
+            );
+
+            let vbr_hwdown = build_args_with_pipe_and_hdr(
+                &cfg,
+                &RunMode::Record {
+                    output_path: PathBuf::from("out.mkv"),
+                },
+                None,
+                None,
+                true,
+            )
+            .join(" ");
+            assert!(
+                vbr_hwdown.contains("-preanalysis true"),
+                "hwdownloaded vbr_peak must emit preanalysis for {codec}: {vbr_hwdown}"
+            );
         }
     }
 }
