@@ -53,6 +53,26 @@ pub enum LogFilter {
     Errors,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProfileScopeFilter {
+    #[default]
+    All,
+    Monitor(u32),
+    Window,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileTargetScope {
+    Desktop {
+        monitor_index: u32,
+        hdr_enabled: bool,
+    },
+    Window {
+        label: String,
+    },
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
     Info,
@@ -179,6 +199,8 @@ pub struct UiState {
     pub toasts: Vec<Toast>,
     pub settings_jump: Option<SettingsSection>,
     pub new_profile_name: String,
+    pub profile_scope_filter: ProfileScopeFilter,
+    pub profile_scope_cache: HashMap<PathBuf, (Option<SystemTime>, ProfileTargetScope)>,
     pub show_profile_toml: bool,
     pub profile_toml_draft: String,
     pub preview_tex: Option<egui::TextureHandle>,
@@ -245,6 +267,8 @@ impl Default for UiState {
             toasts: Vec::new(),
             settings_jump: None,
             new_profile_name: String::new(),
+            profile_scope_filter: ProfileScopeFilter::All,
+            profile_scope_cache: HashMap::new(),
             show_profile_toml: false,
             profile_toml_draft: String::new(),
             preview_tex: None,

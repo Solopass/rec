@@ -3,7 +3,9 @@ use crate::config::{
     VideoConfig, parse_bitrate_mbps,
 };
 use crate::gui::{ActiveKind, RecState};
-use crate::ui::state::{SettingsSection, ToastKind, UiState};
+use crate::ui::state::{
+    ProfileScopeFilter, ProfileTargetScope, SettingsSection, ToastKind, UiState,
+};
 use crate::ui::theme::Tokens;
 use crate::ui::widgets::{self, truncate};
 use crate::windows_enum;
@@ -800,11 +802,101 @@ pub fn draw(
                     );
                     ui.add_space(8.0);
                     let profiles = st.profiles.clone();
+                    // Cache parsed target scope per profile by mtime so dropdown rendering stays cheap.
+                    let profile_scopes: Vec<(String, std::path::PathBuf, ProfileTargetScope)> =
+                        profiles
+                            .iter()
+                            .map(|(name, path)| {
+                                let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+                                let scope = match ui_state.profile_scope_cache.get(path) {
+                                    Some((cached_mtime, cached_scope))
+                                        if *cached_mtime == mtime =>
+                                    {
+                                        cached_scope.clone()
+                                    }
+                                    _ => {
+                                        let parsed = crate::gui::read_profile_target_scope(path);
+                                        ui_state
+                                            .profile_scope_cache
+                                            .insert(path.clone(), (mtime, parsed.clone()));
+                                        parsed
+                                    }
+                                };
+                                (name.clone(), path.clone(), scope)
+                            })
+                            .collect();
+                    ui_state
+                        .profile_scope_cache
+                        .retain(|k, _| profiles.iter().any(|(_, p)| p == k));
+
                     let is_custom = st.is_custom_profile(&st.config_path);
                     egui::Grid::new("md3_prof_grid")
                         .num_columns(2)
                         .spacing([16.0, 8.0])
                         .show(ui, |ui| {
+                            ui.label("Filter by target:");
+                            ui.horizontal_wrapped(|ui| {
+                                if widgets::filter_chip(
+                                    ui,
+                                    t,
+                                    "All",
+                                    ui_state.profile_scope_filter == ProfileScopeFilter::All,
+                                )
+                                .clicked()
+                                {
+                                    ui_state.profile_scope_filter = ProfileScopeFilter::All;
+                                }
+                                let mut monitor_ids: Vec<u32> = if st.monitors.is_empty() {
+                                    let mut ids = Vec::new();
+                                    for (_, _, scope) in &profile_scopes {
+                                        if let ProfileTargetScope::Desktop { monitor_index, .. } =
+                                            *scope
+                                            && !ids.contains(&monitor_index)
+                                        {
+                                            ids.push(monitor_index);
+                                        }
+                                    }
+                                    ids.sort();
+                                    ids
+                                } else {
+                                    st.monitors.iter().map(|m| m.index).collect()
+                                };
+                                if !monitor_ids.contains(&st.cfg.capture.monitor_index)
+                                    && st.cfg.capture.mode.trim().eq_ignore_ascii_case("desktop")
+                                {
+                                    monitor_ids.push(st.cfg.capture.monitor_index);
+                                    monitor_ids.sort();
+                                }
+                                for idx in monitor_ids {
+                                    let chip_label = if !st.monitors.is_empty() {
+                                        if windows_enum::monitor_hdr_active(&st.monitors, idx) {
+                                            format!("Mon {idx} (HDR)")
+                                        } else {
+                                            format!("Mon {idx} (SDR)")
+                                        }
+                                    } else {
+                                        format!("Mon {idx}")
+                                    };
+                                    let active = ui_state.profile_scope_filter
+                                        == ProfileScopeFilter::Monitor(idx);
+                                    if widgets::filter_chip(ui, t, &chip_label, active).clicked() {
+                                        ui_state.profile_scope_filter =
+                                            ProfileScopeFilter::Monitor(idx);
+                                    }
+                                }
+                                if widgets::filter_chip(
+                                    ui,
+                                    t,
+                                    "Window",
+                                    ui_state.profile_scope_filter == ProfileScopeFilter::Window,
+                                )
+                                .clicked()
+                                {
+                                    ui_state.profile_scope_filter = ProfileScopeFilter::Window;
+                                }
+                            });
+                            ui.end_row();
+
                             ui.label("Active profile:");
                             ui.horizontal_wrapped(|ui| {
                                 ui.add_enabled_ui(!locked, |ui| {
@@ -820,16 +912,57 @@ pub fn draw(
                                     egui::ComboBox::from_id_salt("md3_prof_picker")
                                         .selected_text(current_name)
                                         .show_ui(ui, |ui| {
-                                            for (name, path) in &profiles {
+                                            let mut shown = 0usize;
+                                            for (name, path, scope) in &profile_scopes {
+                                                let matches_filter =
+                                                    match ui_state.profile_scope_filter {
+                                                        ProfileScopeFilter::All => true,
+                                                        ProfileScopeFilter::Monitor(idx) => {
+                                                            matches!(
+                                                                scope,
+                                                                ProfileTargetScope::Desktop {
+                                                                    monitor_index,
+                                                                    ..
+                                                                } if *monitor_index == idx
+                                                            )
+                                                        }
+                                                        ProfileScopeFilter::Window => {
+                                                            matches!(
+                                                                scope,
+                                                                ProfileTargetScope::Window { .. }
+                                                            )
+                                                        }
+                                                    };
+                                                if !matches_filter {
+                                                    continue;
+                                                }
+                                                shown += 1;
                                                 let selected =
                                                     crate::gui::normalize_media_key(path)
                                                         == active_key;
-                                                if ui.selectable_label(selected, name).clicked()
+                                                let badge = crate::gui::profile_scope_badge(
+                                                    scope,
+                                                    &st.monitors,
+                                                );
+                                                let display = if badge.is_empty() {
+                                                    name.clone()
+                                                } else {
+                                                    format!("{name}  ·  {badge}")
+                                                };
+                                                if ui
+                                                    .selectable_label(selected, display)
+                                                    .clicked()
                                                     && !selected
                                                 {
                                                     ui_state.capturing_hotkey = None;
-                                                    st.switch_profile(path.clone());
+                                                    st.switch_profile(path.to_path_buf());
                                                 }
+                                            }
+                                            if shown == 0 {
+                                                ui.colored_label(
+                                                    t.on_surface_variant,
+                                                    "(no profiles match this target filter)",
+                                                );
                                             }
                                         });
                                     if ui
@@ -1251,6 +1384,22 @@ pub fn draw(
                                         });
                                     if ui.button("Refresh").clicked() {
                                         st.open_windows = windows_enum::list_visible_windows();
+                                    }
+                                    let has_window_target =
+                                        !st.cfg.capture.window_exe.trim().is_empty()
+                                            || !st.cfg.capture.window_title.trim().is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            has_window_target,
+                                            egui::Button::new("Save Preset + Rule"),
+                                        )
+                                        .on_hover_text(
+                                            "Saves current settings as profiles/<app>.toml and adds/updates an auto-switch rule for this window",
+                                        )
+                                        .clicked()
+                                    {
+                                        ui_state.capturing_hotkey = None;
+                                        st.save_window_preset_and_rule(true);
                                     }
                                 });
                                 ui.end_row();

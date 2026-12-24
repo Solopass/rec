@@ -18,7 +18,9 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Instant, SystemTime};
 
 pub(crate) use library_scan::{move_to_recycle_bin, open_in_shell};
-pub(crate) use profiles::{normalize_config_path, normalize_media_key};
+pub(crate) use profiles::{
+    normalize_config_path, normalize_media_key, profile_scope_badge, read_profile_target_scope,
+};
 
 pub(crate) const WINDOW_TITLE: &str = "rec — AMD RX 9070 XT Recorder";
 

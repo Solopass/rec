@@ -48,6 +48,91 @@ fn strip_toml_suffix_ci(s: &str) -> &str {
         .map_or(s, |i| &s[..i])
 }
 
+/// Convert a `window_exe` regex (such as `(?i)^cs2\.exe$`) into a plain executable name.
+pub(crate) fn clean_exe_from_window_config(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("(?i)") {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_prefix('^') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix('$') {
+        s = rest;
+    }
+    s.replace("\\.", ".").trim().to_string()
+}
+
+/// Read the capture target scope (`desktop` monitor or `window`) from a profile TOML file without modifying it.
+pub(crate) fn read_profile_target_scope(path: &Path) -> crate::ui::state::ProfileTargetScope {
+    use crate::ui::state::ProfileTargetScope;
+    let Ok(raw) = fs::read_to_string(path) else {
+        return ProfileTargetScope::Unknown;
+    };
+    let Ok(cfg) = toml::from_str::<Config>(&raw) else {
+        return ProfileTargetScope::Unknown;
+    };
+    let mode = cfg.capture.mode.trim();
+    if mode.eq_ignore_ascii_case("window") {
+        let exe = clean_exe_from_window_config(&cfg.capture.window_exe);
+        let label = if !exe.is_empty() {
+            exe
+        } else if !cfg.capture.window_title.trim().is_empty() {
+            cfg.capture.window_title.trim().to_string()
+        } else {
+            "Window".to_string()
+        };
+        ProfileTargetScope::Window { label }
+    } else if mode.eq_ignore_ascii_case("desktop") {
+        ProfileTargetScope::Desktop {
+            monitor_index: cfg.capture.monitor_index,
+            hdr_enabled: cfg.capture.hdr_tonemap || cfg.capture.hdr_passthrough,
+        }
+    } else {
+        ProfileTargetScope::Unknown
+    }
+}
+
+/// Format a concise scope tag for the profile dropdown (e.g. `Mon 0 · HDR`, `Mon 1 · SDR`, `Win`).
+pub(crate) fn profile_scope_badge(
+    scope: &crate::ui::state::ProfileTargetScope,
+    monitors: &[crate::windows_enum::MonitorEntry],
+) -> String {
+    use crate::ui::state::ProfileTargetScope;
+    match scope {
+        ProfileTargetScope::Desktop {
+            monitor_index,
+            hdr_enabled,
+        } => {
+            if monitors.is_empty() {
+                if *hdr_enabled {
+                    format!("Mon {monitor_index} · HDR")
+                } else {
+                    format!("Mon {monitor_index}")
+                }
+            } else if crate::windows_enum::monitor_hdr_active(monitors, *monitor_index) {
+                if *hdr_enabled {
+                    format!("Mon {monitor_index} · HDR")
+                } else {
+                    format!("Mon {monitor_index} · HDR mon")
+                }
+            } else if *hdr_enabled {
+                format!("Mon {monitor_index} · HDR→SDR")
+            } else {
+                format!("Mon {monitor_index} · SDR")
+            }
+        }
+        ProfileTargetScope::Window { label } => {
+            if label.is_empty() || label == "Window" {
+                "Win".to_string()
+            } else {
+                format!("Win · {label}")
+            }
+        }
+        ProfileTargetScope::Unknown => String::new(),
+    }
+}
+
 impl RecState {
     pub(crate) fn set_hotkeys_suspended(&mut self, suspended: bool) {
         if self.hotkeys_suspended == suspended {
@@ -830,6 +915,77 @@ impl RecState {
         }
     }
 
+    pub(crate) fn save_window_preset_and_rule(&mut self, auto_replay: bool) -> bool {
+        if self.kind != ActiveKind::Idle || self.stopping {
+            return false;
+        }
+        let exe = clean_exe_from_window_config(&self.cfg.capture.window_exe);
+        let fallback_title = self.cfg.capture.window_title.trim();
+        let rule_exe = if !exe.is_empty() {
+            exe.clone()
+        } else if !fallback_title.is_empty() {
+            fallback_title.to_string()
+        } else {
+            self.push_toast(
+                "Pick an open window or enter an exe first",
+                ToastKind::Warning,
+            );
+            return false;
+        };
+        let stem_base = rule_exe
+            .strip_suffix(".exe")
+            .or_else(|| rule_exe.strip_suffix(".EXE"))
+            .unwrap_or(&rule_exe);
+        let stem: String = stem_base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = stem.trim_matches(['_', '-']).to_string();
+        let profile_name = if stem.is_empty()
+            || stem.eq_ignore_ascii_case("rec")
+            || stem.eq_ignore_ascii_case("default")
+        {
+            format!("win_{}", stem.trim_matches(['_', '-']))
+                .trim_end_matches('_')
+                .to_string()
+        } else {
+            stem
+        };
+        if !self.save_profile_as(&profile_name) {
+            return false;
+        }
+        if let Some(existing) = self
+            .cfg
+            .capture
+            .profile_rules
+            .iter_mut()
+            .find(|r| r.exe.trim().eq_ignore_ascii_case(&rule_exe))
+        {
+            existing.profile = profile_name.clone();
+            existing.auto_replay = auto_replay;
+        } else {
+            self.cfg
+                .capture
+                .profile_rules
+                .push(crate::config::AutoProfileRule {
+                    exe: rule_exe.clone(),
+                    profile: profile_name.clone(),
+                    auto_replay,
+                });
+        }
+        self.reset_auto_arm_state();
+        self.save_config();
+        self.status_banner = format!("Saved preset '{profile_name}' and rule for {rule_exe}");
+        self.push_toast(self.status_banner.clone(), ToastKind::Success);
+        true
+    }
+
     pub(crate) fn open_profiles_folder(&mut self) {
         let dir = self.profiles_dir();
         if let Err(e) = fs::create_dir_all(&dir) {
@@ -928,5 +1084,81 @@ impl RecState {
                 self.push_toast(self.status_banner.clone(), ToastKind::Error);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::ui::state::ProfileTargetScope;
+
+    #[test]
+    fn clean_exe_from_window_config_strips_regex_wrappers() {
+        assert_eq!(clean_exe_from_window_config(r"(?i)^cs2\.exe$"), "cs2.exe");
+        assert_eq!(clean_exe_from_window_config("notepad.exe"), "notepad.exe");
+        assert_eq!(clean_exe_from_window_config("  "), "");
+    }
+
+    #[test]
+    fn read_profile_target_scope_and_badge_classify_desktop_and_window() {
+        let dir = std::env::temp_dir().join(format!("rec_scope_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let desk_path = dir.join("desk.toml");
+        let mut desk = Config::default();
+        desk.capture.mode = "desktop".into();
+        desk.capture.monitor_index = 1;
+        desk.capture.hdr_passthrough = true;
+        desk.save(&desk_path).unwrap();
+
+        let scope = read_profile_target_scope(&desk_path);
+        assert_eq!(
+            scope,
+            ProfileTargetScope::Desktop {
+                monitor_index: 1,
+                hdr_enabled: true,
+            }
+        );
+        let monitors = vec![
+            crate::windows_enum::MonitorEntry {
+                index: 0,
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+                is_hdr_active: true,
+                name: "Mon0".into(),
+            },
+            crate::windows_enum::MonitorEntry {
+                index: 1,
+                left: 0,
+                top: -2160,
+                width: 3840,
+                height: 2160,
+                is_primary: false,
+                is_hdr_active: false,
+                name: "Mon1".into(),
+            },
+        ];
+        assert_eq!(profile_scope_badge(&scope, &monitors), "Mon 1 · HDR→SDR");
+
+        let win_path = dir.join("win.toml");
+        let mut win = Config::default();
+        win.capture.mode = "window".into();
+        win.capture.window_exe = r"(?i)^game\.exe$".into();
+        win.save(&win_path).unwrap();
+
+        let win_scope = read_profile_target_scope(&win_path);
+        assert_eq!(
+            win_scope,
+            ProfileTargetScope::Window {
+                label: "game.exe".into()
+            }
+        );
+        assert_eq!(profile_scope_badge(&win_scope, &monitors), "Win · game.exe");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
