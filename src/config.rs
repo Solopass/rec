@@ -132,6 +132,10 @@ pub struct UiConfig {
     pub hud_opacity: f32,
     pub hud_monitor_index: u32,
     pub hud_show_when_idle: bool,
+    pub preview_enabled: bool,
+    pub preview_fps: u32,
+    pub preview_width: u32,
+    pub test_encode_secs: u32,
 }
 
 impl Default for UiConfig {
@@ -151,6 +155,10 @@ impl Default for UiConfig {
             hud_opacity: 0.85,
             hud_monitor_index: 0,
             hud_show_when_idle: false,
+            preview_enabled: false,
+            preview_fps: 1,
+            preview_width: 640,
+            test_encode_secs: 3,
         }
     }
 }
@@ -521,11 +529,17 @@ impl Config {
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
             toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {e}", path.display()))?
         };
-        cfg.capture.framerate = cfg.capture.framerate.max(1);
-        if cfg.capture.hdr_tonemap && cfg.capture.hdr_passthrough {
-            cfg.capture.hdr_passthrough = false;
+        cfg.normalize();
+        cfg.base_dir = base_dir;
+        Ok(cfg)
+    }
+
+    pub fn normalize(&mut self) {
+        self.capture.framerate = self.capture.framerate.max(1);
+        if self.capture.hdr_tonemap && self.capture.hdr_passthrough {
+            self.capture.hdr_passthrough = false;
         }
-        cfg.capture.hdr_backend = if cfg
+        self.capture.hdr_backend = if self
             .capture
             .hdr_backend
             .trim()
@@ -535,57 +549,65 @@ impl Config {
         } else {
             "zscale".into()
         };
-        if cfg.stream.output_fps > 0 {
-            cfg.stream.output_fps = cfg.stream.output_fps.clamp(15, 120);
+        if self.stream.output_fps > 0 {
+            self.stream.output_fps = self.stream.output_fps.clamp(15, 120);
         }
-        cfg.video.gop = cfg.video.gop.max(1);
-        cfg.stream.gop = cfg.stream.gop.max(1);
-        cfg.output.replay_segment_seconds = cfg.output.replay_segment_seconds.max(1);
-        cfg.output.replay_buffer_seconds = cfg.output.replay_buffer_seconds.max(1);
-        cfg.output.post_clip_seconds = cfg.output.post_clip_seconds.min(30);
-        cfg.ui.scale = if cfg.ui.scale.is_finite() {
-            ((cfg.ui.scale * 100.0).round() / 100.0).clamp(0.80, 1.75)
+        self.video.gop = self.video.gop.max(1);
+        self.stream.gop = self.stream.gop.max(1);
+        self.output.replay_segment_seconds = self.output.replay_segment_seconds.max(1);
+        self.output.replay_buffer_seconds = self.output.replay_buffer_seconds.max(1);
+        self.output.post_clip_seconds = self.output.post_clip_seconds.min(30);
+        self.ui.scale = if self.ui.scale.is_finite() {
+            ((self.ui.scale * 100.0).round() / 100.0).clamp(0.80, 1.75)
         } else {
             1.0
         };
-        cfg.ui.hud_opacity = if cfg.ui.hud_opacity.is_finite() {
-            ((cfg.ui.hud_opacity * 100.0).round() / 100.0).clamp(0.30, 1.0)
+        self.ui.hud_opacity = if self.ui.hud_opacity.is_finite() {
+            ((self.ui.hud_opacity * 100.0).round() / 100.0).clamp(0.30, 1.0)
         } else {
             0.85
         };
-        cfg.audio.desktop_gain_db = if cfg.audio.desktop_gain_db.is_finite() {
-            cfg.audio.desktop_gain_db.clamp(-20.0, 20.0)
+        self.ui.preview_fps = match self.ui.preview_fps {
+            0 | 1 | 2 | 5 => self.ui.preview_fps,
+            n if n < 2 => 1,
+            n if n < 5 => 2,
+            _ => 5,
+        };
+        self.ui.preview_width = self.ui.preview_width.clamp(320, 1280);
+        self.ui.test_encode_secs = self.ui.test_encode_secs.clamp(1, 30);
+        self.audio.desktop_gain_db = if self.audio.desktop_gain_db.is_finite() {
+            self.audio.desktop_gain_db.clamp(-20.0, 20.0)
         } else {
             0.0
         };
-        cfg.audio.mic_gain_db = if cfg.audio.mic_gain_db.is_finite() {
-            cfg.audio.mic_gain_db.clamp(-20.0, 20.0)
+        self.audio.mic_gain_db = if self.audio.mic_gain_db.is_finite() {
+            self.audio.mic_gain_db.clamp(-20.0, 20.0)
         } else {
             0.0
         };
-        cfg.audio.mic_gate_db = if cfg.audio.mic_gate_db.is_finite() {
-            cfg.audio.mic_gate_db.clamp(-80.0, -20.0)
+        self.audio.mic_gate_db = if self.audio.mic_gate_db.is_finite() {
+            self.audio.mic_gate_db.clamp(-80.0, -20.0)
         } else {
             -80.0
         };
-        cfg.audio.ptt_release_delay_ms = cfg.audio.ptt_release_delay_ms.min(2000);
-        cfg.output.max_storage_gb = if cfg.output.max_storage_gb.is_finite() {
-            cfg.output.max_storage_gb.clamp(0.0, 2000.0)
+        self.audio.ptt_release_delay_ms = self.audio.ptt_release_delay_ms.min(2000);
+        self.output.max_storage_gb = if self.output.max_storage_gb.is_finite() {
+            self.output.max_storage_gb.clamp(0.0, 2000.0)
         } else {
             0.0
         };
-        cfg.output.low_disk_warning_gb = if cfg.output.low_disk_warning_gb.is_finite() {
-            cfg.output.low_disk_warning_gb.clamp(0.0, 500.0)
+        self.output.low_disk_warning_gb = if self.output.low_disk_warning_gb.is_finite() {
+            self.output.low_disk_warning_gb.clamp(0.0, 500.0)
         } else {
             5.0
         };
-        cfg.video.qp_i = cfg.video.qp_i.min(255);
-        cfg.video.qp_p = cfg.video.qp_p.min(255);
-        cfg.video.qp_b = cfg.video.qp_b.min(255);
-        cfg.video.b_frames = cfg.video.b_frames.min(3);
-        cfg.video.pa_taq_mode = cfg.video.pa_taq_mode.min(2);
-        if !cfg.audio.desktop_loopback {
-            cfg.audio.mic_aec = false;
+        self.video.qp_i = self.video.qp_i.min(255);
+        self.video.qp_p = self.video.qp_p.min(255);
+        self.video.qp_b = self.video.qp_b.min(255);
+        self.video.b_frames = self.video.b_frames.min(3);
+        self.video.pa_taq_mode = self.video.pa_taq_mode.min(2);
+        if !self.audio.desktop_loopback {
+            self.audio.mic_aec = false;
         }
         let trim_or_default = |field: &mut String, default: String| {
             let trimmed = field.trim();
@@ -596,55 +618,101 @@ impl Config {
             }
         };
         let default_capture = CaptureConfig::default();
-        trim_or_default(&mut cfg.capture.mode, default_capture.mode);
-        if cfg.capture.capture_mode.trim().is_empty()
-            || cfg
+        trim_or_default(&mut self.capture.mode, default_capture.mode);
+        if self.capture.capture_mode.trim().is_empty()
+            || self
                 .capture
                 .capture_mode
                 .chars()
                 .any(|c| matches!(c, ':' | ',' | ';' | '[' | ']') || c.is_whitespace())
         {
-            cfg.capture.capture_mode = default_capture.capture_mode;
+            self.capture.capture_mode = default_capture.capture_mode;
         }
         let default_video = VideoConfig::default();
-        trim_or_default(&mut cfg.video.codec, default_video.codec);
-        trim_or_default(&mut cfg.video.rate_control, default_video.rate_control);
-        if cfg.video.rate_control.eq_ignore_ascii_case("cqp") {
-            cfg.video.preencode = false;
-            cfg.video.preanalysis = false;
+        trim_or_default(&mut self.video.codec, default_video.codec);
+        trim_or_default(&mut self.video.rate_control, default_video.rate_control);
+        if self.video.rate_control.eq_ignore_ascii_case("cqp") {
+            self.video.preencode = false;
+            self.video.preanalysis = false;
         }
-        if !cfg.video.codec.eq_ignore_ascii_case("av1_amf") {
-            cfg.video.preanalysis = false;
-        }
-        trim_or_default(&mut cfg.video.bitrate, default_video.bitrate);
-        trim_or_default(&mut cfg.video.max_bitrate, default_video.max_bitrate);
-        trim_or_default(&mut cfg.video.bufsize, cfg.video.max_bitrate.clone());
-        trim_or_default(&mut cfg.video.aq_mode, default_video.aq_mode);
-        trim_or_default(&mut cfg.video.pa_paq_mode, default_video.pa_paq_mode);
-        clamp_qp_for_codec(&mut cfg.video);
+        trim_or_default(&mut self.video.bitrate, default_video.bitrate);
+        trim_or_default(&mut self.video.max_bitrate, default_video.max_bitrate);
+        trim_or_default(&mut self.video.bufsize, self.video.max_bitrate.clone());
+        trim_or_default(&mut self.video.aq_mode, default_video.aq_mode);
+        trim_or_default(&mut self.video.pa_paq_mode, default_video.pa_paq_mode);
+        clamp_qp_for_codec(&mut self.video);
         let default_audio = AudioConfig::default();
-        trim_or_default(&mut cfg.audio.bitrate, default_audio.bitrate);
+        trim_or_default(&mut self.audio.bitrate, default_audio.bitrate);
         let default_out = OutputConfig::default();
-        if cfg.output.record_dir.trim().is_empty() {
-            cfg.output.record_dir = default_out.record_dir;
+        if self.output.record_dir.trim().is_empty() {
+            self.output.record_dir = default_out.record_dir;
         }
-        if cfg.output.replay_dir.trim().is_empty() {
-            cfg.output.replay_dir = default_out.replay_dir;
+        if self.output.replay_dir.trim().is_empty() {
+            self.output.replay_dir = default_out.replay_dir;
         }
-        if cfg.output.clip_dir.trim().is_empty() {
-            cfg.output.clip_dir = default_out.clip_dir;
+        if self.output.clip_dir.trim().is_empty() {
+            self.output.clip_dir = default_out.clip_dir;
         }
-        if cfg.output.screenshot_dir.trim().is_empty() {
-            cfg.output.screenshot_dir = default_out.screenshot_dir;
+        if self.output.screenshot_dir.trim().is_empty() {
+            self.output.screenshot_dir = default_out.screenshot_dir;
         }
         let default_stream = StreamConfig::default();
-        trim_or_default(&mut cfg.stream.codec, default_stream.codec);
-        trim_or_default(&mut cfg.stream.bitrate, default_stream.bitrate);
-        trim_or_default(&mut cfg.stream.max_bitrate, default_stream.max_bitrate);
-        trim_or_default(&mut cfg.stream.bufsize, cfg.stream.max_bitrate.clone());
-        trim_or_default(&mut cfg.stream.audio_bitrate, default_stream.audio_bitrate);
-        cfg.base_dir = base_dir;
+        trim_or_default(&mut self.stream.codec, default_stream.codec);
+        trim_or_default(&mut self.stream.bitrate, default_stream.bitrate);
+        trim_or_default(&mut self.stream.max_bitrate, default_stream.max_bitrate);
+        trim_or_default(&mut self.stream.bufsize, self.stream.max_bitrate.clone());
+        trim_or_default(&mut self.stream.audio_bitrate, default_stream.audio_bitrate);
+    }
+
+    /// Serialize this config to pretty TOML with `stream.key` cleared so it is safe to paste into an AI or share.
+    pub fn to_shareable_toml(&self) -> Result<String, String> {
+        let mut copy = self.clone();
+        copy.stream.key.clear();
+        toml::to_string_pretty(&copy).map_err(|e| format!("failed to serialize TOML: {e}"))
+    }
+
+    /// Parse a pasted preset TOML string (optionally wrapped in a markdown code fence)
+    /// and normalize all values without silently defaulting on syntax errors.
+    pub fn parse_preset_toml(raw: &str) -> Result<Self, String> {
+        let mut trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            let after_lang = rest.find('\n').map_or(rest, |idx| &rest[idx + 1..]);
+            if let Some(stripped) = after_lang.trim_end().strip_suffix("```") {
+                trimmed = stripped.trim();
+            }
+        }
+        if trimmed.is_empty() {
+            return Err("TOML input is empty".into());
+        }
+        let mut cfg: Self =
+            toml::from_str(trimmed).map_err(|e| format!("failed to parse TOML: {e}"))?;
+        cfg.normalize();
         Ok(cfg)
+    }
+
+    /// Build a copy-paste prompt for creating or tweaking a `rec` TOML preset with an AI.
+    pub fn ai_preset_prompt(&self) -> String {
+        let current = self.to_shareable_toml().unwrap_or_default();
+        format!(
+            "Create or update a preset TOML file for `rec` (Windows AMD GPU screen recorder using FFmpeg AMF).\n\
+Return ONLY valid TOML in a single code block—no prose before or after. Keep `stream.key = \"\"` empty.\n\
+\n\
+Key valid values:\n\
+- `[capture] mode`: \"desktop\" | \"window\" | \"region\"\n\
+- `[capture] hdr_backend`: \"zscale\" (CPU, default) | \"libplacebo\" (GPU/Vulkan)\n\
+- `[capture] hdr_tonemap` / `hdr_passthrough`: booleans (mutually exclusive)\n\
+- `[video] codec`: \"av1_amf\" (RX 7000+) | \"hevc_amf\" | \"h264_amf\"\n\
+- `[video] rate_control`: \"cqp\" | \"cbr\" | \"vbr_latency\" | \"vbr_peak\" (cqp disables preencode/preanalysis)\n\
+- `[video] qp_i/qp_p/qp_b`: 0..=255 (AV1) or 0..=51 (HEVC/H.264), `b_frames`: 0..=3, `pa_taq_mode`: 0..=2\n\
+- `[audio] desktop_mode`: \"all_desktop\" | \"include_process\" | \"exclude_process\", gains: -20.0..=20.0 dB, `mic_gate_db`: -80.0..=-20.0\n\
+- `[stream] output_fps`: 0 or 15..=120, `output_resolution`: \"\" or even \"WxH\" (e.g. \"1920x1080\")\n\
+\n\
+Goal: <describe the preset you want here, e.g. 1440p60 low-size game clips or HDR passthrough>\n\
+\n\
+Current config (stream.key redacted):\n\
+```toml\n\
+{current}```\n"
+        )
     }
 
     /// Resolve a configured directory path (relative paths are anchored to the config file's directory).
@@ -1446,9 +1514,51 @@ audio_bitrate = " 128k "
             .unwrap();
             let cfg = Config::load(&path).unwrap();
             assert!(cfg.video.preencode);
-            assert!(!cfg.video.preanalysis);
+            assert!(cfg.video.preanalysis);
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preset_toml_roundtrip_redacts_secret_and_normalizes_values() {
+        let mut cfg = Config::default();
+        cfg.stream.key = "live_super_secret_123".into();
+        cfg.capture.hdr_backend = "libplacebo".into();
+
+        let exported = cfg.to_shareable_toml().unwrap();
+        assert!(!exported.contains("live_super_secret_123"));
+        assert!(exported.contains("libplacebo"));
+
+        let prompt = cfg.ai_preset_prompt();
+        assert!(prompt.contains("libplacebo"));
+        assert!(prompt.contains("Return ONLY valid TOML"));
+        assert!(!prompt.contains("live_super_secret_123"));
+
+        let raw = r#"
+[capture]
+hdr_backend = "LIBPLACEBO"
+hdr_tonemap = true
+hdr_passthrough = true
+
+[video]
+codec = "hevc_amf"
+rate_control = "cqp"
+qp_i = 99
+"#;
+        let parsed = Config::parse_preset_toml(raw).unwrap();
+        assert_eq!(parsed.capture.hdr_backend, "libplacebo");
+        assert!(parsed.capture.hdr_tonemap);
+        assert!(!parsed.capture.hdr_passthrough);
+        assert_eq!(parsed.video.codec, "hevc_amf");
+        assert!(parsed.video.qp_i <= 51);
+
+        assert!(Config::parse_preset_toml("").is_err());
+        assert!(Config::parse_preset_toml("not valid [toml").is_err());
+
+        let fenced = format!("```toml\n{raw}\n```");
+        let parsed_fenced = Config::parse_preset_toml(&fenced).unwrap();
+        assert_eq!(parsed_fenced.capture.hdr_backend, "libplacebo");
+        assert_eq!(parsed_fenced.video.codec, "hevc_amf");
     }
 }

@@ -830,6 +830,56 @@ impl RecState {
         }
     }
 
+    pub(crate) fn open_profiles_folder(&mut self) {
+        let dir = self.profiles_dir();
+        if let Err(e) = fs::create_dir_all(&dir) {
+            let msg = format!("Failed to create profiles folder: {e}");
+            self.log(msg.clone());
+            self.push_toast(msg, ToastKind::Error);
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let clean = crate::config::clean_windows_path_string(&dir);
+            if let Err(e) = std::process::Command::new("explorer.exe").arg(clean).spawn() {
+                let msg = format!("Failed to open profiles folder: {e}");
+                self.log(msg.clone());
+                self.push_toast(msg, ToastKind::Error);
+            }
+        }
+    }
+
+    pub(crate) fn apply_toml_draft(&mut self, raw: &str) -> Result<(), String> {
+        if self.kind != ActiveKind::Idle || self.stopping {
+            return Err("Stop recording before loading a TOML preset".into());
+        }
+        let mut parsed = Config::parse_preset_toml(raw)?;
+        let pasted_key = parsed.stream.key.trim();
+        if (pasted_key.is_empty() || pasted_key == "***") && !self.cfg.stream.key.trim().is_empty()
+        {
+            parsed.stream.key = self.cfg.stream.key.clone();
+        }
+        let watch_changed = parsed.capture.watch_exes != self.cfg.capture.watch_exes
+            || parsed.capture.profile_rules != self.cfg.capture.profile_rules;
+        parsed.base_dir = self.cfg.base_dir.clone();
+        self.cfg = parsed;
+        self.watch_exes_text = self.cfg.capture.watch_exes.join(", ");
+        self.hotkeys_suspended = false;
+        self.pre_ptt_mic_muted = None;
+        self.ptt_tracker.reset();
+        self.poll_ptt_step();
+        self.sync_ui_prefs = true;
+        self.auto_profile_dirty_warned = false;
+        if watch_changed {
+            self.reset_auto_arm_state();
+        }
+        let msg = "Loaded TOML preset into editor — tweak as needed, then Save or Save As .toml";
+        self.log(msg);
+        self.status_banner = msg.into();
+        self.push_toast(msg, ToastKind::Success);
+        Ok(())
+    }
+
     pub(crate) fn delete_profile(&mut self, path: &Path) {
         if self.kind != ActiveKind::Idle || self.stopping || !self.is_custom_profile(path) {
             return;

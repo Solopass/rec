@@ -3083,6 +3083,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn apply_toml_draft_preserves_stream_key_and_updates_cfg() {
+        let dir = std::env::temp_dir().join(format!("rec_toml_draft_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.stream.key = "keep_my_key".into();
+        let mut st = make_test_state(dir.join("rec.toml"), cfg);
+
+        let pasted = r#"
+[capture]
+hdr_backend = "libplacebo"
+watch_exes = ["cs2.exe", "RocketLeague.exe"]
+
+[video]
+codec = "hevc_amf"
+"#;
+        st.apply_toml_draft(pasted).unwrap();
+        assert_eq!(st.cfg.capture.hdr_backend, "libplacebo");
+        assert_eq!(st.cfg.video.codec, "hevc_amf");
+        assert_eq!(st.cfg.stream.key, "keep_my_key");
+        assert_eq!(st.watch_exes_text, "cs2.exe, RocketLeague.exe");
+
+        assert!(st.apply_toml_draft("broken = [").is_err());
+
+        let redacted_key = "[stream]\nkey = \"***\"\n";
+        st.apply_toml_draft(redacted_key).unwrap();
+        assert_eq!(st.cfg.stream.key, "keep_my_key");
+
+        st.kind = ActiveKind::Recording;
+        assert!(st.apply_toml_draft(pasted).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(windows)]
     #[test]
     fn available_disk_space_gb_returns_none_for_nonexistent_drive() {

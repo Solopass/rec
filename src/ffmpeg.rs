@@ -1198,6 +1198,229 @@ fn build_screenshot_filter_with_hdr(cap: &CaptureConfig, monitor_hdr_active: boo
     }
 }
 
+/// Summary returned by [`run_test_encode`].
+#[derive(Debug, Clone)]
+pub struct TestEncodeResult {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub duration_secs: u32,
+    pub avg_mbps: f64,
+}
+
+/// Build FFmpeg args that capture a single scaled binary PPM (`P6`) preview frame to stdout.
+pub fn build_preview_frame_args(
+    cfg: &Config,
+    monitor_hdr_active: bool,
+    width: u32,
+) -> Vec<String> {
+    let hdr = cfg.capture.hdr_tonemap || cfg.capture.hdr_passthrough || monitor_hdr_active;
+    let base_filter = build_screenshot_filter_with_hdr(&cfg.capture, hdr);
+    let w = width.clamp(320, 1280);
+    let scaled = base_filter
+        .strip_suffix("[v]")
+        .map_or_else(
+            || format!("{base_filter},scale={w}:-2[v]"),
+            |prefix| format!("{prefix},scale={w}:-2[v]"),
+        );
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-filter_complex".into(),
+        scaled,
+        "-map".into(),
+        "[v]".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "image2pipe".into(),
+        "-vcodec".into(),
+        "ppm".into(),
+        "-".into(),
+    ]
+}
+
+/// Parse a binary PPM (`P6`, 8-bit maxval 255) image into `(width, height, rgb_bytes)`.
+pub fn decode_ppm_p6(bytes: &[u8]) -> Result<(usize, usize, &[u8]), String> {
+    let mut i = 0;
+    let next_token = |idx: &mut usize| -> Result<String, String> {
+        loop {
+            while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+                *idx += 1;
+            }
+            if *idx < bytes.len() && bytes[*idx] == b'#' {
+                while *idx < bytes.len() && bytes[*idx] != b'\n' {
+                    *idx += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let start = *idx;
+        while *idx < bytes.len() && !bytes[*idx].is_ascii_whitespace() && bytes[*idx] != b'#' {
+            *idx += 1;
+        }
+        if start == *idx {
+            return Err("truncated PPM header".into());
+        }
+        String::from_utf8(bytes[start..*idx].to_vec())
+            .map_err(|_| "invalid UTF-8 in PPM header".into())
+    };
+
+    let magic = next_token(&mut i)?;
+    if magic != "P6" {
+        return Err(format!("expected PPM P6, got {magic}"));
+    }
+    let width: usize = next_token(&mut i)?
+        .parse()
+        .map_err(|_| "invalid PPM width".to_string())?;
+    let height: usize = next_token(&mut i)?
+        .parse()
+        .map_err(|_| "invalid PPM height".to_string())?;
+    let maxval: usize = next_token(&mut i)?
+        .parse()
+        .map_err(|_| "invalid PPM maxval".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("PPM dimensions must be positive".into());
+    }
+    if maxval != 255 {
+        return Err(format!("unsupported PPM maxval: {maxval}"));
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_whitespace() {
+        return Err("missing whitespace after PPM header".into());
+    }
+    i += 1;
+    let expected = width
+        .checked_mul(height)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| "PPM dimensions overflow".to_string())?;
+    let end = i
+        .checked_add(expected)
+        .ok_or_else(|| "PPM payload offset overflow".to_string())?;
+    if bytes.len() < end {
+        return Err(format!(
+            "truncated PPM pixel data: expected {expected} bytes, got {}",
+            bytes.len() - i
+        ));
+    }
+    Ok((width, height, &bytes[i..end]))
+}
+
+/// Capture a single scaled PPM preview frame using the configured capture source and HDR backend.
+pub fn capture_preview_frame(cfg: &Config) -> Result<Vec<u8>, String> {
+    validate_capture_config(&cfg.capture)?;
+    let monitors = crate::windows_enum::list_monitors();
+    let monitor_hdr_active =
+        crate::windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+    let args = build_preview_frame_args(cfg, monitor_hdr_active, cfg.ui.preview_width);
+    let output = ffmpeg_command()
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run ffmpeg preview: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("preview exited with {}", output.status)
+        } else {
+            msg.lines().last().unwrap_or(msg).to_string()
+        });
+    }
+    if output.stdout.is_empty() {
+        return Err("preview returned empty frame".into());
+    }
+    Ok(output.stdout)
+}
+
+/// Build FFmpeg args for a short video-only test encode using the active encoder and HDR settings.
+pub fn build_test_encode_args(
+    cfg: &Config,
+    output_path: &Path,
+    monitor_hdr_active: bool,
+    seconds: u32,
+) -> Vec<String> {
+    let secs = seconds.clamp(1, 30);
+    let mut test_cfg = cfg.clone();
+    test_cfg.audio.enabled = false;
+    test_cfg.audio.desktop_loopback = false;
+    test_cfg.audio.device.clear();
+    let mut args = build_args_with_pipe_and_hdr(
+        &test_cfg,
+        &RunMode::Record {
+            output_path: output_path.to_path_buf(),
+        },
+        None,
+        None,
+        monitor_hdr_active,
+    );
+    if let Some(pos) = args.iter().rposition(|a| a == "-f") {
+        args.insert(pos, secs.to_string());
+        args.insert(pos, "-t".into());
+    } else {
+        args.push("-t".into());
+        args.push(secs.to_string());
+    }
+    args
+}
+
+/// Record a short video-only test clip to `out_path` and return size/bitrate metrics.
+pub fn run_test_encode_to(
+    cfg: &Config,
+    seconds: u32,
+    out_path: &Path,
+) -> Result<TestEncodeResult, String> {
+    validate_capture_config(&cfg.capture)?;
+    let secs = seconds.clamp(1, 30);
+    if let Some(parent) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let _ = std::fs::remove_file(out_path);
+    let monitors = crate::windows_enum::list_monitors();
+    let monitor_hdr_active =
+        crate::windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+    let args = build_test_encode_args(cfg, out_path, monitor_hdr_active, secs);
+    let output = ffmpeg_command()
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to run test encode: {e}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(out_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("test encode exited with {}", output.status)
+        } else {
+            msg.lines().last().unwrap_or(msg).to_string()
+        });
+    }
+    let size_bytes = std::fs::metadata(out_path)
+        .map_err(|e| format!("test encode output missing: {e}"))?
+        .len();
+    let avg_mbps = (size_bytes as f64 * 8.0) / (secs as f64 * 1_000_000.0);
+    Ok(TestEncodeResult {
+        path: out_path.to_path_buf(),
+        size_bytes,
+        duration_secs: secs,
+        avg_mbps,
+    })
+}
+
+/// Record a short video-only test clip to a temp MKV file and return size/bitrate metrics.
+pub fn run_test_encode(cfg: &Config, seconds: u32) -> Result<TestEncodeResult, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let out_path = std::env::temp_dir().join(format!("rec_test_encode_{stamp}.mkv"));
+    run_test_encode_to(cfg, seconds, &out_path)
+}
+
 /// Capture a single PNG screenshot using the configured capture source.
 pub fn take_screenshot(cfg: &Config, out: Option<PathBuf>) -> Result<PathBuf, String> {
     let monitors = crate::windows_enum::list_monitors();
@@ -2045,6 +2268,30 @@ Encoders:
             "libplacebo=format=rgb24:tonemapping=hable:colorspace=gbr:color_primaries=bt709:color_trc=iec61966-2-1:range=pc"
         ));
         assert!(!lp_shot.contains("zscale"));
+    }
+
+    #[test]
+    fn preview_frame_and_test_encode_args_build_expected_commands() {
+        let mut cfg = Config::default();
+        cfg.capture.hdr_backend = "libplacebo".into();
+        let preview = build_preview_frame_args(&cfg, true, 640);
+        let preview_joined = preview.join(" ");
+        assert!(preview_joined.contains("scale=640:-2[v]"));
+        assert!(preview_joined.contains("libplacebo="));
+        assert!(preview_joined.contains("-f image2pipe -vcodec ppm -"));
+
+        let mut ppm = b"P6\n# comment\n2 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0]);
+        let (w, h, rgb) = decode_ppm_p6(&ppm).expect("valid ppm p6");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb, &[255, 0, 0, 0, 255, 0]);
+
+        let out = Path::new("rec_test_encode.mkv");
+        let test_args = build_test_encode_args(&cfg, out, false, 5);
+        let test_joined = test_args.join(" ");
+        assert!(test_joined.contains("-t 5 -f matroska"));
+        assert!(test_joined.contains("rec_test_encode.mkv"));
+        assert!(!test_joined.contains("-i pipe:"));
     }
 
     #[test]

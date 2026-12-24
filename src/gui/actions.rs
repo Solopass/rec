@@ -250,6 +250,7 @@ impl RecState {
     }
 
     pub(crate) fn warn_if_hdr_auto_tonemap(&mut self) {
+        self.monitors = crate::windows_enum::list_monitors();
         static HDR_AUTO_TONEMAP_WARNED: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
         self.warn_if_hdr_auto_tonemap_with(&HDR_AUTO_TONEMAP_WARNED);

@@ -3,7 +3,7 @@ use crate::config::{
     VideoConfig, parse_bitrate_mbps,
 };
 use crate::gui::{ActiveKind, RecState};
-use crate::ui::state::{SettingsSection, UiState};
+use crate::ui::state::{SettingsSection, ToastKind, UiState};
 use crate::ui::theme::Tokens;
 use crate::ui::widgets::{self, truncate};
 use crate::windows_enum;
@@ -806,8 +806,8 @@ pub fn draw(
                         .spacing([16.0, 8.0])
                         .show(ui, |ui| {
                             ui.label("Active profile:");
-                            ui.add_enabled_ui(!locked, |ui| {
-                                ui.horizontal_wrapped(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(!locked, |ui| {
                                     let active_key =
                                         crate::gui::normalize_media_key(&st.config_path);
                                     let current_name = profiles
@@ -846,6 +846,12 @@ pub fn draw(
                                         st.delete_profile(&p);
                                     }
                                 });
+                                if widgets::filter_chip(ui, t, "Refresh", false).clicked() {
+                                    st.refresh_profiles();
+                                }
+                                if widgets::filter_chip(ui, t, "Open Folder", false).clicked() {
+                                    st.open_profiles_folder();
+                                }
                             });
                             ui.end_row();
 
@@ -866,7 +872,92 @@ pub fn draw(
                                 });
                             });
                             ui.end_row();
+
+                            ui.label("AI / TOML:");
+                            ui.horizontal_wrapped(|ui| {
+                                if widgets::filter_chip(ui, t, "Copy AI Prompt", false).clicked() {
+                                    ui.ctx().copy_text(st.cfg.ai_preset_prompt());
+                                    st.push_toast(
+                                        "Copied AI preset prompt (stream key redacted)",
+                                        ToastKind::Success,
+                                    );
+                                }
+                                if widgets::filter_chip(ui, t, "Copy TOML", false).clicked() {
+                                    match st.cfg.to_shareable_toml() {
+                                        Ok(text) => {
+                                            ui.ctx().copy_text(text);
+                                            st.push_toast(
+                                                "Copied current TOML (stream key redacted)",
+                                                ToastKind::Success,
+                                            );
+                                        }
+                                        Err(e) => st.push_toast(e, ToastKind::Error),
+                                    }
+                                }
+                                if widgets::filter_chip(
+                                    ui,
+                                    t,
+                                    "Import / Edit TOML",
+                                    ui_state.show_profile_toml,
+                                )
+                                .clicked()
+                                {
+                                    ui_state.show_profile_toml = !ui_state.show_profile_toml;
+                                    if ui_state.show_profile_toml
+                                        && ui_state.profile_toml_draft.trim().is_empty()
+                                        && let Ok(text) = st.cfg.to_shareable_toml()
+                                    {
+                                        ui_state.profile_toml_draft = text;
+                                    }
+                                }
+                            });
+                            ui.end_row();
                         });
+                    if ui_state.show_profile_toml {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Paste AI-generated TOML below, click Load into UI to tweak with normal controls, then Save or Save As .toml.",
+                            )
+                            .size(11.5)
+                            .color(t.on_surface_variant),
+                        );
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(!locked, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("profile_toml_scroll")
+                                .max_height(210.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut ui_state.profile_toml_draft)
+                                            .code_editor()
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(10),
+                                    );
+                                });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if widgets::filter_chip(ui, t, "Load into UI", false).clicked() {
+                                    ui_state.capturing_hotkey = None;
+                                    if let Err(e) = st.apply_toml_draft(&ui_state.profile_toml_draft)
+                                    {
+                                        st.log(format!("TOML import failed: {e}"));
+                                        st.status_banner = e.clone();
+                                        st.push_toast(e, ToastKind::Error);
+                                    }
+                                }
+                                if widgets::filter_chip(ui, t, "Load Current", false).clicked() {
+                                    match st.cfg.to_shareable_toml() {
+                                        Ok(text) => ui_state.profile_toml_draft = text,
+                                        Err(e) => st.push_toast(e, ToastKind::Error),
+                                    }
+                                }
+                                if widgets::filter_chip(ui, t, "Clear", false).clicked() {
+                                    ui_state.profile_toml_draft.clear();
+                                }
+                            });
+                        });
+                    }
                 },
             );
 
@@ -1271,6 +1362,22 @@ pub fn draw(
                                 ui.vertical(|ui| {
                                     let mut rules_changed = false;
                                     let mut remove_idx = None;
+                                    let profile_options: Vec<(String, String)> = st
+                                        .profiles
+                                        .iter()
+                                        .map(|(label, path)| {
+                                            if st.is_custom_profile(path) {
+                                                let stem = path
+                                                    .file_stem()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or(label.as_str())
+                                                    .to_string();
+                                                (stem.clone(), stem)
+                                            } else {
+                                                ("default".to_string(), label.clone())
+                                            }
+                                        })
+                                        .collect();
                                     for (idx, rule) in
                                         st.cfg.capture.profile_rules.iter_mut().enumerate()
                                     {
@@ -1285,16 +1392,60 @@ pub fn draw(
                                             {
                                                 rules_changed = true;
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::TextEdit::singleline(&mut rule.profile)
-                                                        .desired_width(110.0)
-                                                        .hint_text("profile name"),
-                                                )
-                                                .changed()
-                                            {
-                                                rules_changed = true;
-                                            }
+                                            let trimmed_prof = rule.profile.trim();
+                                            let match_prof = trimmed_prof
+                                                .len()
+                                                .checked_sub(5)
+                                                .filter(|&i| {
+                                                    trimmed_prof.is_char_boundary(i)
+                                                        && trimmed_prof[i..]
+                                                            .eq_ignore_ascii_case(".toml")
+                                                })
+                                                .map_or(trimmed_prof, |i| &trimmed_prof[..i])
+                                                .to_string();
+                                            let matched_label = profile_options
+                                                .iter()
+                                                .find(|(val, _)| {
+                                                    val.eq_ignore_ascii_case(&match_prof)
+                                                        || (val == "default"
+                                                            && match_prof
+                                                                .eq_ignore_ascii_case("rec"))
+                                                })
+                                                .map(|(_, label)| label.clone());
+                                            let is_missing = !trimmed_prof.is_empty()
+                                                && matched_label.is_none();
+                                            let selected_text = if trimmed_prof.is_empty() {
+                                                "Select profile...".to_string()
+                                            } else if let Some(label) = matched_label {
+                                                label
+                                            } else {
+                                                format!("{trimmed_prof} (missing)")
+                                            };
+                                            egui::ComboBox::from_id_salt(("auto_rule_prof", idx))
+                                                .width(125.0)
+                                                .selected_text(if is_missing {
+                                                    egui::RichText::new(selected_text)
+                                                        .color(t.warning)
+                                                } else {
+                                                    egui::RichText::new(selected_text)
+                                                })
+                                                .show_ui(ui, |ui| {
+                                                    for (val, label) in &profile_options {
+                                                        let selected = match_prof
+                                                            .eq_ignore_ascii_case(val)
+                                                            || (val == "default"
+                                                                && match_prof
+                                                                    .eq_ignore_ascii_case("rec"));
+                                                        if ui
+                                                            .selectable_label(selected, label)
+                                                            .clicked()
+                                                            && !selected
+                                                        {
+                                                            rule.profile = val.clone();
+                                                            rules_changed = true;
+                                                        }
+                                                    }
+                                                });
                                             if ui
                                                 .checkbox(&mut rule.auto_replay, "Auto-replay")
                                                 .changed()
@@ -1325,7 +1476,162 @@ pub fn draw(
                                     }
                                 });
                                 ui.end_row();
+                                ui.label("Capture preview:");
+                                ui.horizontal_wrapped(|ui| {
+                                    let preview_was_enabled = st.cfg.ui.preview_enabled;
+                                    widgets::md_switch(
+                                        ui,
+                                        t,
+                                        &mut st.cfg.ui.preview_enabled,
+                                        true,
+                                    );
+                                    if !preview_was_enabled && st.cfg.ui.preview_enabled {
+                                        ui_state.preview_error = None;
+                                    }
+                                    let rate_label = match st.cfg.ui.preview_fps {
+                                        0 => "Manual",
+                                        1 => "1 FPS",
+                                        2 => "2 FPS",
+                                        _ => "5 FPS",
+                                    };
+                                    egui::ComboBox::from_id_salt("preview_fps_combo")
+                                        .width(82.0)
+                                        .selected_text(rate_label)
+                                        .show_ui(ui, |ui| {
+                                            for (fps, lbl) in [
+                                                (0u32, "Manual"),
+                                                (1, "1 FPS"),
+                                                (2, "2 FPS"),
+                                                (5, "5 FPS"),
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut st.cfg.ui.preview_fps,
+                                                    fps,
+                                                    lbl,
+                                                );
+                                            }
+                                        });
+                                    let width_label = format!("{}px", st.cfg.ui.preview_width);
+                                    egui::ComboBox::from_id_salt("preview_width_combo")
+                                        .width(74.0)
+                                        .selected_text(width_label)
+                                        .show_ui(ui, |ui| {
+                                            for w in [480u32, 640, 960] {
+                                                ui.selectable_value(
+                                                    &mut st.cfg.ui.preview_width,
+                                                    w,
+                                                    format!("{w}px"),
+                                                );
+                                            }
+                                        });
+                                    let can_refresh = !locked && ui_state.preview_rx.is_none();
+                                    let refresh_clicked = ui
+                                        .add_enabled(can_refresh, egui::Button::new("Refresh Now"))
+                                        .clicked();
+                                    if refresh_clicked {
+                                        let cfg = st.cfg.clone();
+                                        let ctx = ui.ctx().clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        ui_state.preview_rx = Some(rx);
+                                        ui_state.preview_error = None;
+                                        ui_state.preview_last_at = Some(std::time::Instant::now());
+                                        std::thread::spawn(move || {
+                                            let _ =
+                                                tx.send(crate::ffmpeg::capture_preview_frame(&cfg));
+                                            ctx.request_repaint();
+                                        });
+                                    }
+                                });
+                                ui.end_row();
                             });
+
+                        // Poll in-flight preview frame capture
+                        if let Some(rx) = &ui_state.preview_rx {
+                            match rx.try_recv() {
+                                Ok(Ok(ppm_bytes)) => {
+                                    ui_state.preview_rx = None;
+                                    match crate::ffmpeg::decode_ppm_p6(&ppm_bytes) {
+                                        Ok((w, h, rgb)) => {
+                                            let color = egui::ColorImage::from_rgb([w, h], rgb);
+                                            ui_state.preview_tex = Some(ui.ctx().load_texture(
+                                                "settings_capture_preview",
+                                                color,
+                                                egui::TextureOptions::LINEAR,
+                                            ));
+                                            ui_state.preview_error = None;
+                                        }
+                                        Err(e) => {
+                                            ui_state.preview_error =
+                                                Some(format!("Failed to decode preview: {e}"));
+                                        }
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    ui_state.preview_rx = None;
+                                    ui_state.preview_error = Some(e);
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    ui_state.preview_rx = None;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                            }
+                        }
+
+                        // Auto-refresh preview when enabled and idle (pause after errors until manual Refresh Now)
+                        if !locked
+                            && !st.window_hidden
+                            && st.cfg.ui.preview_enabled
+                            && st.cfg.ui.preview_fps > 0
+                            && ui_state.preview_rx.is_none()
+                            && ui_state.preview_error.is_none()
+                        {
+                            let interval = std::time::Duration::from_secs_f64(
+                                1.0 / st.cfg.ui.preview_fps as f64,
+                            );
+                            let due = ui_state
+                                .preview_last_at
+                                .is_none_or(|t0| t0.elapsed() >= interval);
+                            if due {
+                                let cfg = st.cfg.clone();
+                                let ctx = ui.ctx().clone();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                ui_state.preview_rx = Some(rx);
+                                ui_state.preview_last_at = Some(std::time::Instant::now());
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(crate::ffmpeg::capture_preview_frame(&cfg));
+                                    ctx.request_repaint();
+                                });
+                            } else if let Some(t0) = ui_state.preview_last_at {
+                                ui.ctx()
+                                    .request_repaint_after(interval.saturating_sub(t0.elapsed()));
+                            }
+                        }
+
+                        if ui_state.preview_tex.is_some() || ui_state.preview_error.is_some() {
+                            ui.add_space(6.0);
+                            if let Some(tex) = &ui_state.preview_tex {
+                                let [w, h] = tex.resolution();
+                                if w > 0 && h > 0 {
+                                    let aspect = w as f32 / h as f32;
+                                    let avail_w = ui.available_width().min(420.0);
+                                    let draw_h = (avail_w / aspect).min(220.0);
+                                    let draw_w = draw_h * aspect;
+                                    ui.image((tex.id(), egui::vec2(draw_w, draw_h)));
+                                }
+                            }
+                            if let Some(err) = &ui_state.preview_error {
+                                ui.colored_label(t.error, format!("Preview error: {err}"));
+                            }
+                            if st.cfg.ui.preview_enabled {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Shows framing, cursor, and HDR tonemap/backend colors (not codec compression). Auto-pauses while recording.",
+                                    )
+                                    .size(11.0)
+                                    .color(t.on_surface_variant),
+                                );
+                            }
+                        }
                     });
                 },
             );
@@ -1399,9 +1705,6 @@ pub fn draw(
                                     });
                                 if st.cfg.video.codec != codec_before {
                                     crate::config::clamp_qp_for_codec(&mut st.cfg.video);
-                                    if !st.cfg.video.codec.eq_ignore_ascii_case("av1_amf") {
-                                        st.cfg.video.preanalysis = false;
-                                    }
                                 }
                                 ui.end_row();
 
@@ -1570,8 +1873,6 @@ pub fn draw(
 
                                         let is_cqp =
                                             st.cfg.video.rate_control.eq_ignore_ascii_case("cqp");
-                                        let is_av1 =
-                                            st.cfg.video.codec.eq_ignore_ascii_case("av1_amf");
                                         ui.label("Preencode / Preanalysis:");
                                         ui.horizontal(|ui| {
                                             widgets::md_switch(
@@ -1587,14 +1888,103 @@ pub fn draw(
                                                 ui,
                                                 t,
                                                 &mut st.cfg.video.preanalysis,
-                                                !locked && !is_cqp && is_av1,
+                                                !locked && !is_cqp,
                                             )
                                             .on_disabled_hover_text(
-                                                "Preanalysis requires AV1 (av1_amf) with VBR or CBR rate control",
+                                                "Preanalysis requires VBR or CBR rate control",
                                             );
                                         });
                                         ui.end_row();
                                     });
+                                // Poll in-flight test encode
+                                if let Some(rx) = &ui_state.test_encode_rx {
+                                    match rx.try_recv() {
+                                        Ok(Ok(res)) => {
+                                            ui_state.test_encode_rx = None;
+                                            ui_state.test_encode_error = None;
+                                            let mb = res.size_bytes as f64 / (1024.0 * 1024.0);
+                                            st.push_toast(
+                                                format!(
+                                                    "Test encode ready: {mb:.2} MB ({:.2} Mbps)",
+                                                    res.avg_mbps
+                                                ),
+                                                ToastKind::Success,
+                                            );
+                                            ui_state.test_encode_result = Some(res);
+                                        }
+                                        Ok(Err(e)) => {
+                                            ui_state.test_encode_rx = None;
+                                            ui_state.test_encode_error = Some(e.clone());
+                                            st.push_toast(
+                                                format!("Test encode failed: {e}"),
+                                                ToastKind::Error,
+                                            );
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            ui_state.test_encode_rx = None;
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Test encode:");
+                                    egui::ComboBox::from_id_salt("test_encode_secs_combo")
+                                        .width(64.0)
+                                        .selected_text(format!("{}s", st.cfg.ui.test_encode_secs))
+                                        .show_ui(ui, |ui| {
+                                            for s in [3u32, 5, 10] {
+                                                ui.selectable_value(
+                                                    &mut st.cfg.ui.test_encode_secs,
+                                                    s,
+                                                    format!("{s}s"),
+                                                );
+                                            }
+                                        });
+                                    let running = ui_state.test_encode_rx.is_some();
+                                    let can_run = !locked && !running;
+                                    if ui
+                                        .add_enabled(
+                                            can_run,
+                                            egui::Button::new(if running {
+                                                "Encoding..."
+                                            } else {
+                                                "Run Test"
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        let cfg = st.cfg.clone();
+                                        let secs = st.cfg.ui.test_encode_secs;
+                                        let ctx = ui.ctx().clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        ui_state.test_encode_rx = Some(rx);
+                                        ui_state.test_encode_error = None;
+                                        std::thread::spawn(move || {
+                                            let _ =
+                                                tx.send(crate::ffmpeg::run_test_encode(&cfg, secs));
+                                            ctx.request_repaint();
+                                        });
+                                    }
+                                    if let Some(res) = &ui_state.test_encode_result {
+                                        let mb = res.size_bytes as f64 / (1024.0 * 1024.0);
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{mb:.2} MB · {:.2} Mbps · {}s",
+                                                res.avg_mbps, res.duration_secs
+                                            ))
+                                            .size(11.5)
+                                            .color(t.on_surface_variant),
+                                        );
+                                        if widgets::filter_chip(ui, t, "Open Clip", false).clicked()
+                                        {
+                                            st.reveal_in_explorer(&res.path);
+                                        }
+                                    }
+                                    if let Some(err) = &ui_state.test_encode_error {
+                                        ui.colored_label(t.error, err);
+                                    }
+                                });
                                 let _ = qp_max;
                             });
                     });

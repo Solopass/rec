@@ -72,6 +72,24 @@ enum Commands {
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
+    /// Capture a single scaled PPM preview frame using the configured capture source and HDR backend
+    Preview {
+        /// Optional output PPM path (defaults to temp file)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Optional preview width in pixels (320..=1280)
+        #[arg(short, long)]
+        width: Option<u32>,
+    },
+    /// Run a short video-only test encode using the active encoder and HDR settings
+    TestEncode {
+        /// Optional duration in seconds (1..=30; defaults to config ui.test_encode_secs)
+        #[arg(short, long)]
+        seconds: Option<u32>,
+        /// Optional output MKV path (defaults to %TEMP%\rec_test_encode_<unix_ms>.mkv)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
     /// Print the exact FFmpeg command line that would be run for recording
     DryRun,
     /// Stream to RTMP endpoint configured in rec.toml
@@ -232,6 +250,47 @@ fn run() -> Result<(), String> {
                 windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
             let path = ffmpeg::take_screenshot_with_hdr(&cfg, out, monitor_hdr)?;
             println!("saved screenshot -> {}", path.display());
+            Ok(())
+        }
+        Commands::Preview { out, width } => {
+            let mut preview_cfg = cfg.clone();
+            if let Some(w) = width {
+                preview_cfg.ui.preview_width = w.clamp(320, 1280);
+            }
+            let t0 = Instant::now();
+            let ppm = ffmpeg::capture_preview_frame(&preview_cfg)?;
+            let elapsed_ms = t0.elapsed().as_millis();
+            let (w, h, _) = ffmpeg::decode_ppm_p6(&ppm)?;
+            let out_path = out.unwrap_or_else(|| std::env::temp_dir().join("rec_preview.ppm"));
+            if let Some(parent) = out_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+            fs::write(&out_path, &ppm)
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            println!(
+                "path={} width={w} height={h} bytes={} elapsed_ms={elapsed_ms}",
+                out_path.display(),
+                ppm.len()
+            );
+            Ok(())
+        }
+        Commands::TestEncode { seconds, out } => {
+            let secs = seconds.unwrap_or(cfg.ui.test_encode_secs).clamp(1, 30);
+            let t0 = Instant::now();
+            let res = match out {
+                Some(path) => ffmpeg::run_test_encode_to(&cfg, secs, &path)?,
+                None => ffmpeg::run_test_encode(&cfg, secs)?,
+            };
+            let elapsed_ms = t0.elapsed().as_millis();
+            let mb = res.size_bytes as f64 / (1024.0 * 1024.0);
+            println!(
+                "path={} size_bytes={} size_mb={mb:.2} duration_secs={} avg_mbps={:.2} elapsed_ms={elapsed_ms}",
+                res.path.display(),
+                res.size_bytes,
+                res.duration_secs,
+                res.avg_mbps
+            );
             Ok(())
         }
         Commands::DryRun => {
