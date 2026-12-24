@@ -248,7 +248,15 @@ fn run() -> Result<(), String> {
             let monitors = windows_enum::list_monitors();
             let monitor_hdr =
                 windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
-            let path = ffmpeg::take_screenshot_with_hdr(&cfg, out, monitor_hdr)?;
+            let (effective_cfg, hdr_warn) = if !monitors.is_empty() {
+                ffmpeg::sanitize_hdr_for_monitor(&cfg, monitor_hdr)
+            } else {
+                (cfg.clone(), None)
+            };
+            if let Some(msg) = hdr_warn {
+                eprintln!("warning: {msg}");
+            }
+            let path = ffmpeg::take_screenshot_with_hdr(&effective_cfg, out, monitor_hdr)?;
             println!("saved screenshot -> {}", path.display());
             Ok(())
         }
@@ -325,6 +333,18 @@ fn run_record(
         }
         None => make_recording_path(cfg)?,
     };
+
+    let monitors = windows_enum::list_monitors();
+    let monitor_hdr = windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+    let (effective_cfg, hdr_warn) = if !monitors.is_empty() {
+        ffmpeg::sanitize_hdr_for_monitor(cfg, monitor_hdr)
+    } else {
+        (cfg.clone(), None)
+    };
+    if let Some(msg) = hdr_warn {
+        eprintln!("warning: {msg}");
+    }
+    let cfg = &effective_cfg;
 
     println!("recording -> {}", output_path.display());
     let mut proc = FfmpegProcess::spawn(
@@ -561,6 +581,18 @@ fn run_replay(cfg: &Config, stop_flag: &AtomicBool) -> Result<(), String> {
         "replay buffer active ({}s). Press {} to save clip, Ctrl+C to quit.",
         cfg.output.replay_buffer_seconds, cfg.hotkeys.save_clip
     );
+
+    let monitors = windows_enum::list_monitors();
+    let monitor_hdr = windows_enum::monitor_hdr_active(&monitors, cfg.capture.monitor_index);
+    let (effective_cfg, hdr_warn) = if !monitors.is_empty() {
+        ffmpeg::sanitize_hdr_for_monitor(cfg, monitor_hdr)
+    } else {
+        (cfg.clone(), None)
+    };
+    if let Some(msg) = hdr_warn {
+        eprintln!("warning: {msg}");
+    }
+    let cfg = &effective_cfg;
 
     let mut proc = FfmpegProcess::spawn(cfg, mode.clone()).map_err(|e| {
         format!(

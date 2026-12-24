@@ -1940,8 +1940,11 @@ pub fn draw(
                                                 &mut st.cfg.video.preanalysis,
                                                 !locked && !is_cqp,
                                             )
+                                            .on_hover_text(
+                                                "AMF omits -preanalysis true on direct GPU frames (no hwdownload) to avoid encoder init error 4",
+                                            )
                                             .on_disabled_hover_text(
-                                                "Preanalysis requires VBR or CBR rate control",
+                                                "Preanalysis requires VBR or CBR rate control (and is omitted by AMF on direct GPU frames without hwdownload)",
                                             );
                                         });
                                         ui.end_row();
